@@ -1,0 +1,1 @@
+GET /v1/tenants/east/effective?env=prod&app=api&revision=3

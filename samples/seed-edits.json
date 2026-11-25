@@ -1,0 +1,7 @@
+[
+  {"scope":{"kind":"TENANT"},"key":"timeout","op":"SET","value":10},
+  {"scope":{"kind":"ENVIRONMENT","env":"prod"},"key":"timeout","op":"SET","value":20},
+  {"scope":{"kind":"TENANT"},"key":"timeout.text","op":"SET","kind":"TEMPLATE","value":"ms={{timeout}}"},
+  {"scope":{"kind":"TENANT"},"key":"internal.disabled","op":"SET","value":false},
+  {"scope":{"kind":"APPLICATION","env":"prod","app":"api"},"key":"internal.disabled","op":"MASK"}
+]
