@@ -89,17 +89,19 @@ public final class ReleaseService {
 
     public ReleaseValidator.Summary preview(TenantKey tenant, String draftId) throws IOException {
         LayerSet candidate;
+        LayerSet previous;
         long base;
         lock.lock();
         try {
             healthy();
             DraftPatch draft = drafts.require(tenant, draftId);
             base = draft.base();
-            candidate = history(tenant).require(base).material().edit(draft);
+            previous = history(tenant).require(base).material();
+            candidate = previous.edit(draft);
         } finally {
             lock.unlock();
         }
-        return validator.check(candidate, base);
+        return validator.check(previous, candidate, base);
     }
 
     public Result publish(TenantKey tenant, long expectedHead, String key, String draft) throws IOException {
@@ -134,8 +136,9 @@ public final class ReleaseService {
                             Json.object("expected", expectedHead, "actual", previous.number()));
                 }
                 if (expectedHead == Long.MAX_VALUE) throw new Problem(507, "REVISION_LIMIT", "revision space exhausted");
+                LayerSet previousMaterial = previous.material();
                 LayerSet material = candidate(tenant, history, previous, kind, draftId, target);
-                result = persist(history, material, expectedHead, key, kind, draftId, target, fingerprint);
+                result = persist(history, previousMaterial, material, expectedHead, key, kind, draftId, target, fingerprint);
             }
         } finally {
             lock.unlock();
@@ -157,10 +160,11 @@ public final class ReleaseService {
         return previous.material().edit(draft);
     }
 
-    private Result persist(TenantHistory history, LayerSet material, long parent, String key, Activation.Kind kind,
-                           String draftId, Long target, String fingerprint) throws IOException {
+    private Result persist(TenantHistory history, LayerSet previousMaterial, LayerSet material, long parent,
+                           String key, Activation.Kind kind, String draftId, Long target, String fingerprint)
+            throws IOException {
         long number = parent + 1;
-        var checks = validator.check(material, number);
+        var checks = validator.check(previousMaterial, material, number);
         if (!checks.valid()) {
             throw new Problem(422, "INVALID_CANDIDATE", "candidate cannot resolve all contexts", checks.json());
         }

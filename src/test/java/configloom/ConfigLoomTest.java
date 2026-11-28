@@ -1,7 +1,14 @@
 package configloom;
 
+import configloom.catalog.ContextCatalog;
+import configloom.catalog.ContextKey;
+import configloom.catalog.Definition;
+import configloom.catalog.DraftPatch;
+import configloom.catalog.LayerSet;
 import configloom.catalog.Scope;
+import configloom.catalog.TenantKey;
 import configloom.observe.SubscriberKey;
+import configloom.release.Impact;
 import configloom.store.AppliedFile;
 import configloom.transport.ConfigClient;
 import configloom.transport.LoopbackRelay;
@@ -28,6 +35,10 @@ public final class ConfigLoomTest {
                 new Case("layer-mask-drop-null-isolation", ConfigLoomTest::layers),
                 new Case("structured-source-graph", ConfigLoomTest::graph),
                 new Case("candidate-context-error-aggregation", ConfigLoomTest::candidate),
+                new Case("narrow-validation-counters", ConfigLoomTest::narrowCounters),
+                new Case("narrow-validation-parity", ConfigLoomTest::narrowParity),
+                new Case("narrow-impact-closure", ConfigLoomTest::impactClosure),
+                new Case("narrow-invalid-keeps-head", ConfigLoomTest::narrowInvalidKeepsHead),
                 new Case("conditional-publish-and-receipt", ConfigLoomTest::publishReplay),
                 new Case("concurrent-compare-and-swap", ConfigLoomTest::compete),
                 new Case("revoke-source-only-and-etag", ConfigLoomTest::revokeSource),
@@ -134,6 +145,213 @@ public final class ConfigLoomTest {
             reject("INVALID_CANDIDATE", () -> client.publish(EAST, 1, "mask", masked));
             var issue = Json.map(Json.array(client.preview(EAST, masked).get("issues")).getFirst());
             equal("MASKED_REFERENCE", Json.map(issue.get("explanation")).get("code"));
+        }
+    }
+
+    private static String digestId(String label) {
+        return Json.digest(label);
+    }
+
+    private static void narrowCounters() throws Exception {
+        try (var dir = new Scratch(); var running = server(dir.root, Boundary.NONE);
+             var client = new ConfigClient(running.uri())) {
+            publish(client, EAST, 0, "seed",
+                    edit(Scope.tenant(), "shared", 1),
+                    template(Scope.tenant(), "alias", "{{shared}}"),
+                    edit(Scope.environment("prod"), "env.only", true));
+            var snapshot = Map.of(
+                    "candidate_contexts", metric(client, "candidate_contexts"),
+                    "candidate_skipped", metric(client, "candidate_skipped"),
+                    "context_evaluations", metric(client, "context_evaluations"),
+                    "graph_edges", metric(client, "graph_edges"),
+                    "graph_visits", metric(client, "graph_visits"));
+
+            // An application-scope edit touches exactly one of the two registered east contexts.
+            String leaf = client.draft(EAST, 1, List.of(edit(Scope.application(API), "leaf", 7)));
+            var preview = client.preview(EAST, leaf);
+            equal(2L, Json.integer(preview.get("contexts")));
+            equal(1L, Json.integer(preview.get("evaluated")));
+            equal(0L, Json.integer(preview.get("invalid")));
+            client.publish(EAST, 1, "leaf-publish", leaf);
+            equal(snapshot.get("candidate_contexts") + 2, metric(client, "candidate_contexts"));
+            equal(snapshot.get("candidate_skipped") + 2, metric(client, "candidate_skipped"));
+            equal(snapshot.get("context_evaluations") + 2, metric(client, "context_evaluations"));
+            equal(2L, client.head(EAST));
+            equal(7L, Json.integer(value(document(client, API, 2L), "leaf")));
+            equal(true, document(client, WORKER, 2L).fields().containsKey("alias"));
+
+            // An environment-scope edit reaches every application registered under the environment.
+            long beforeContexts = metric(client, "candidate_contexts");
+            publish(client, EAST, 2, "env-edit", edit(Scope.environment("prod"), "env.only", false));
+            equal(beforeContexts + 2, metric(client, "candidate_contexts"));
+
+            // A tenant-scope edit reaches every context of the tenant, but never another tenant.
+            beforeContexts = metric(client, "candidate_contexts");
+            publish(client, EAST, 3, "tenant-edit", edit(Scope.tenant(), "shared", 2));
+            equal(beforeContexts + 2, metric(client, "candidate_contexts"));
+            long westBefore = metric(client, "candidate_contexts");
+            publish(client, WEST, 0, "west-edit", edit(Scope.tenant(), "shared", 3));
+            equal(westBefore + 1, metric(client, "candidate_contexts"));
+            equal(2L, Json.integer(value(document(client, API, null), "alias")));
+            equal(3L, Json.integer(value(document(client, WEST_API, null), "shared")));
+
+            // Replaying a committed command performs no candidate evaluation at all.
+            long replayContexts = metric(client, "candidate_contexts");
+            equal(true, client.publish(EAST, 3, "tenant-edit",
+                    client.draft(EAST, 3, List.of(edit(Scope.tenant(), "shared", 2)))).replayed());
+            equal(replayContexts, metric(client, "candidate_contexts"));
+
+            // Revalidation after successive dependency edits follows the real closure each time,
+            // and a revoke revalidates only the contexts whose winning definitions change back.
+            long tracked = metric(client, "candidate_contexts");
+            publish(client, EAST, 4, "dep-one", edit(Scope.application(API), "shared", 5));
+            equal(tracked + 1, metric(client, "candidate_contexts"));
+            publish(client, EAST, 5, "dep-two", template(Scope.application(API), "alias", "{{shared}}"));
+            equal(tracked + 2, metric(client, "candidate_contexts"));
+            equal("5", value(document(client, API, 6L), "alias").toString());
+            tracked = metric(client, "candidate_contexts");
+            client.revoke(EAST, 6, "rollback", 4);
+            // Rolling back to revision 4 removes only the application-scope alias, so one closure.
+            equal(tracked + 1, metric(client, "candidate_contexts"));
+            equal(2L, Json.integer(value(document(client, API, 7L), "alias")));
+            equal(2L, Json.integer(value(document(client, API, 7L), "shared")));
+            client.revoke(EAST, 7, "rollback-again", 0);
+            // Rolling back to empty material changes every context of the tenant.
+            equal(2L, Json.integer(metric(client, "candidate_contexts") - tracked - 1));
+            equal(true, document(client, API, 8L).fields().isEmpty());
+        }
+    }
+
+    private static void narrowParity() throws Exception {
+        var catalog = new ContextCatalog(CONTEXTS);
+        var metrics = new Metrics();
+        var resolver = new configloom.resolve.DocumentResolver(metrics, Boundary.NONE, 2 * 1024 * 1024);
+        var validator = new configloom.release.ReleaseValidator(resolver, catalog, metrics);
+
+        LayerSet seed = LayerSet.empty(EAST).edit(new configloom.catalog.DraftPatch(EAST, 0, List.of(
+                new DraftPatch.Edit(Scope.tenant(), "base", DraftPatch.Operation.SET,
+                        new Definition(Definition.Kind.LITERAL, 1)),
+                new DraftPatch.Edit(Scope.tenant(), "a", DraftPatch.Operation.SET,
+                        new Definition(Definition.Kind.TEMPLATE, "{{base}}")),
+                new DraftPatch.Edit(Scope.environment("prod"), "b", DraftPatch.Operation.SET,
+                        new Definition(Definition.Kind.TEMPLATE, "{{a}}"))), digestId("seed")));
+        equal(true, validator.check(seed, 1).valid());
+
+        // Masking the template winner inside one application surfaces the same indirect
+        // MASKED_REFERENCE chain (b -> a) a full validation would produce.
+        LayerSet masked = seed.edit(new DraftPatch(EAST, 1, List.of(
+                new DraftPatch.Edit(Scope.application(API), "a", DraftPatch.Operation.MASK,
+                        new Definition(Definition.Kind.MASK, null))), digestId("masked")));
+        var fullMask = validator.check(masked, 2);
+        var narrowMask = validator.check(seed, masked, 2);
+        equal(fullMask.contexts(), narrowMask.contexts());
+        equal(fullMask.invalid(), narrowMask.invalid());
+        equal(fullMask.json().get("issues"), narrowMask.json().get("issues"));
+        equal(1, narrowMask.evaluated());
+        var maskIssue = Json.map(Json.array(narrowMask.json().get("issues")).getFirst());
+        equal("MASKED_REFERENCE", Json.map(maskIssue.get("explanation")).get("code"));
+        equal(List.of("b", "a"), Json.map(maskIssue.get("explanation")).get("chain"));
+
+        // A tenant-scope template edit introducing an absent key reaches every context and
+        // reports the same chain as a full validation.
+        LayerSet missing = seed.edit(new DraftPatch(EAST, 1, List.of(
+                new DraftPatch.Edit(Scope.tenant(), "a", DraftPatch.Operation.SET,
+                        new Definition(Definition.Kind.TEMPLATE, "{{ghost}}"))), digestId("missing")));
+        var fullMissing = validator.check(missing, 2);
+        var narrowMissing = validator.check(seed, missing, 2);
+        equal(fullMissing.json().get("issues"), narrowMissing.json().get("issues"));
+        equal(2, narrowMissing.evaluated());
+        equal(2, narrowMissing.invalid());
+        var missingIssue = Json.map(Json.array(narrowMissing.json().get("issues")).getFirst());
+        equal("MISSING_REFERENCE", Json.map(missingIssue.get("explanation")).get("code"));
+        equal(List.of("a", "ghost"), Json.map(missingIssue.get("explanation")).get("chain"));
+
+        // A DROP that removes the only environment definition affects just that layer's contexts.
+        LayerSet dropped = seed.edit(new DraftPatch(EAST, 1, List.of(
+                new DraftPatch.Edit(Scope.environment("prod"), "b", DraftPatch.Operation.DROP, null)),
+                digestId("dropped")));
+        equal(true, validator.check(seed, dropped, 2).valid());
+        equal(2, validator.check(seed, dropped, 2).evaluated());
+
+        // A no-op rewrite changes no winning definition, so no context needs re-evaluation.
+        LayerSet unchanged = seed.edit(new DraftPatch(EAST, 1, List.of(
+                new DraftPatch.Edit(Scope.tenant(), "base", DraftPatch.Operation.SET,
+                        new Definition(Definition.Kind.LITERAL, 1))), digestId("unchanged")));
+        var noop = validator.check(seed, unchanged, 2);
+        equal(0, noop.evaluated());
+        equal(true, noop.valid());
+    }
+
+    private static void impactClosure() throws Exception {
+        var catalog = new ContextCatalog(CONTEXTS);
+        LayerSet empty = LayerSet.empty(EAST);
+        LayerSet tenantKey = empty.edit(new DraftPatch(EAST, 0, List.of(
+                new DraftPatch.Edit(Scope.tenant(), "k", DraftPatch.Operation.SET,
+                        new Definition(Definition.Kind.LITERAL, 1))), digestId("t1")));
+        equal(List.of(API, WORKER), Impact.affected(catalog, empty, tenantKey));
+
+        LayerSet appKey = tenantKey.edit(new DraftPatch(EAST, 1, List.of(
+                new DraftPatch.Edit(Scope.application(API), "k", DraftPatch.Operation.SET,
+                        new Definition(Definition.Kind.LITERAL, 2))), digestId("t2")));
+        equal(List.of(API), Impact.affected(catalog, tenantKey, appKey));
+
+        LayerSet envKey = appKey.edit(new DraftPatch(EAST, 2, List.of(
+                new DraftPatch.Edit(Scope.environment("prod"), "k", DraftPatch.Operation.SET,
+                        new Definition(Definition.Kind.LITERAL, 3))), digestId("t3")));
+        equal(List.of(API, WORKER), Impact.affected(catalog, appKey, envKey));
+
+        LayerSet dropped = envKey.edit(new DraftPatch(EAST, 3, List.of(
+                new DraftPatch.Edit(Scope.application(API), "k", DraftPatch.Operation.DROP, null)),
+                digestId("t4")));
+        equal(List.of(API), Impact.affected(catalog, envKey, dropped));
+
+        // A definition with identical content and digest is not a material change.
+        LayerSet rewritten = dropped.edit(new DraftPatch(EAST, 4, List.of(
+                new DraftPatch.Edit(Scope.tenant(), "k", DraftPatch.Operation.SET,
+                        new Definition(Definition.Kind.LITERAL, 1))), digestId("t5")));
+        equal(List.of(), Impact.affected(catalog, dropped, rewritten));
+
+        // Changes stay inside their tenant boundary.
+        LayerSet west = LayerSet.empty(WEST).edit(new DraftPatch(WEST, 0, List.of(
+                new DraftPatch.Edit(Scope.tenant(), "k", DraftPatch.Operation.SET,
+                        new Definition(Definition.Kind.LITERAL, 9))), digestId("w1")));
+        equal(List.of(WEST_API), Impact.affected(catalog, LayerSet.empty(WEST), west));
+    }
+
+    private static void narrowInvalidKeepsHead() throws Exception {
+        try (var dir = new Scratch(); var running = server(dir.root, Boundary.NONE);
+             var client = new ConfigClient(running.uri())) {
+            publish(client, EAST, 0, "seed",
+                    edit(Scope.tenant(), "base", 1),
+                    template(Scope.tenant(), "alias", "{{base}}"));
+            equal(1L, client.head(EAST));
+            long checked = metric(client, "candidate_contexts");
+
+            // A narrow application edit that masks the template dependency is rejected, and the
+            // narrow validation surfaces exactly the affected closure's MASKED_REFERENCE.
+            String bad = client.draft(EAST, 1, List.of(
+                    operation(Scope.application(API), "base", "MASK")));
+            var preview = client.preview(EAST, bad);
+            equal(2L, Json.integer(preview.get("contexts")));
+            equal(1L, Json.integer(preview.get("evaluated")));
+            equal(1L, Json.integer(preview.get("invalid")));
+            var issue = Json.map(Json.array(preview.get("issues")).getFirst());
+            equal("api", Json.map(issue.get("context")).get("app"));
+            equal("MASKED_REFERENCE", Json.map(issue.get("explanation")).get("code"));
+            reject("INVALID_CANDIDATE", () -> client.publish(EAST, 1, "bad-mask", bad));
+            equal(1L, client.head(EAST));
+            // The failed publish still only evaluated the single affected closure.
+            equal(checked + 2, metric(client, "candidate_contexts"));
+
+            // The untouched worker context and the old api document remain readable at the old head.
+            equal(1L, Json.integer(value(document(client, WORKER, 1L), "alias")));
+            equal(1L, Json.integer(value(document(client, API, 1L), "alias")));
+
+            // Undoing the faulty plan with a valid narrow edit publishes against the unchanged head.
+            publish(client, EAST, 1, "repair", edit(Scope.application(API), "base", 8));
+            equal(2L, client.head(EAST));
+            equal(8L, Json.integer(value(document(client, API, null), "alias")));
+            equal(1L, Json.integer(value(document(client, WORKER, null), "alias")));
         }
     }
 

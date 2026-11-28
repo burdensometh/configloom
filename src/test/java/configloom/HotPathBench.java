@@ -50,14 +50,22 @@ public final class HotPathBench {
             }
             report("sibling-context-get", times);
             long checked = metric(client, "candidate_contexts");
+            long skipped = metric(client, "candidate_skipped");
+            long evaluations = metric(client, "context_evaluations");
             long nodes = metric(client, "overlay_definitions");
             long edges = metric(client, "graph_edges");
+            long visits = metric(client, "graph_visits");
             long t = System.nanoTime();
             publish(client, EAST, 1, "single-leaf", edit(Scope.application(contexts.getLast()), "shared.17", 99));
             long elapsed = System.nanoTime() - t;
-            equal((long) count, metric(client, "candidate_contexts") - checked);
-            System.out.printf("publish-single-leaf contexts=%d definitions=%d edges=%d elapsed_ms=%.2f%n",
-                    count, metric(client, "overlay_definitions") - nodes, metric(client, "graph_edges") - edges,
+            // A narrow application-scope edit revalidates only the one affected context closure,
+            // regardless of how many sibling applications are registered for the tenant.
+            equal(1L, metric(client, "candidate_contexts") - checked);
+            equal((long) count - 1, metric(client, "candidate_skipped") - skipped);
+            equal(1L, metric(client, "context_evaluations") - evaluations);
+            System.out.printf("publish-single-leaf contexts=%d evaluated=1 skipped=%d definitions=%d edges=%d visits=%d elapsed_ms=%.2f%n",
+                    count, count - 1, metric(client, "overlay_definitions") - nodes,
+                    metric(client, "graph_edges") - edges, metric(client, "graph_visits") - visits,
                     elapsed / 1_000_000d);
             equal(99L, Json.integer(value(document(client, contexts.getLast(), 2L), "alias")));
             equal(17L, Json.integer(value(document(client, contexts.getFirst(), 2L), "alias")));

@@ -1,6 +1,7 @@
 package configloom.release;
 
 import configloom.catalog.ContextCatalog;
+import configloom.catalog.ContextKey;
 import configloom.catalog.LayerSet;
 import configloom.Json;
 import configloom.Metrics;
@@ -10,8 +11,10 @@ import configloom.template.TemplateProblem;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public final class ReleaseValidator {
     private static final int MAX_REPORTED = 32;
@@ -22,14 +25,14 @@ public final class ReleaseValidator {
         }
     }
 
-    public record Summary(int contexts, int invalid, List<Issue> issues) {
+    public record Summary(int contexts, int evaluated, int invalid, List<Issue> issues) {
         public boolean valid() {
             return invalid == 0;
         }
 
         public Map<String, Object> json() {
-            return Json.object("valid", valid(), "contexts", contexts, "invalid", invalid,
-                    "issues", issues.stream().map(Issue::json).toList());
+            return Json.object("valid", valid(), "contexts", contexts, "evaluated", evaluated,
+                    "invalid", invalid, "issues", issues.stream().map(Issue::json).toList());
         }
     }
 
@@ -44,10 +47,25 @@ public final class ReleaseValidator {
     }
 
     public Summary check(LayerSet material, long revision) throws IOException {
+        return check(catalog.contexts(material.tenant()), material, revision);
+    }
+
+    public Summary check(LayerSet previous, LayerSet candidate, long revision) throws IOException {
+        List<ContextKey> affected = Impact.affected(catalog, previous, candidate);
+        Summary summary = check(affected, candidate, revision);
+        metrics.add(Metrics.Count.CANDIDATE_SKIPPED, summary.contexts() - summary.evaluated());
+        return summary;
+    }
+
+    private Summary check(List<ContextKey> targets, LayerSet material, long revision) throws IOException {
         var contexts = catalog.contexts(material.tenant());
+        Set<ContextKey> selected = new HashSet<>(targets);
         var errors = new ArrayList<Issue>();
         int invalid = 0;
+        int evaluated = 0;
         for (var context : contexts) {
+            if (!selected.contains(context)) continue;
+            evaluated++;
             metrics.increment(Metrics.Count.CANDIDATE_CONTEXTS);
             Map<String, Object> detail = null;
             try {
@@ -63,6 +81,6 @@ public final class ReleaseValidator {
                 if (errors.size() < MAX_REPORTED) errors.add(new Issue(context.json(), detail));
             }
         }
-        return new Summary(contexts.size(), invalid, List.copyOf(errors));
+        return new Summary(contexts.size(), evaluated, invalid, List.copyOf(errors));
     }
 }

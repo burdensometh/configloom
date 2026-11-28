@@ -32,7 +32,7 @@ public final class DocumentResolver {
         Map<String, Definition> definitions = new TreeMap<>();
         winners.forEach((name, winner) -> definitions.put(name, winner.definition()));
         var graph = ReferenceGraph.bind(definitions, metrics);
-        var values = new ReferenceEvaluator(graph).all();
+        var values = new ReferenceEvaluator(graph, metrics).all();
         var fields = new TreeMap<String, EffectiveDocument.Field>();
         winners.forEach((key, winner) -> {
             var source = ref(key, winner);

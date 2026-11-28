@@ -2,6 +2,7 @@ package configloom.template;
 
 import configloom.catalog.Definition;
 import configloom.Json;
+import configloom.Metrics;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -21,12 +22,14 @@ public final class ReferenceEvaluator {
     private static final int MAX_DOCUMENT_TRACE = 256 * 1024;
 
     private final ReferenceGraph graph;
+    private final Metrics metrics;
     private final Map<String, Value> values = new TreeMap<>();
     private final List<String> chain = new ArrayList<>();
     private final Set<String> visiting = new HashSet<>();
 
-    public ReferenceEvaluator(ReferenceGraph graph) {
+    public ReferenceEvaluator(ReferenceGraph graph, Metrics metrics) {
         this.graph = graph;
+        this.metrics = metrics;
     }
 
     public Map<String, Value> all() {
@@ -50,6 +53,7 @@ public final class ReferenceEvaluator {
             }
             return cached;
         }
+        metrics.increment(Metrics.Count.GRAPH_VISITS);
         var node = graph.nodes().get(key);
         if (node == null) throw error("MISSING_REFERENCE", key, "reference names an absent key");
         if (node.definition().kind() == Definition.Kind.MASK) {
