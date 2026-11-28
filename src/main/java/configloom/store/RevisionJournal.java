@@ -17,6 +17,10 @@ public final class RevisionJournal {
         void observed(Revision revision) throws IOException;
     }
 
+    public interface FrameVisitor {
+        void observed(byte[] body) throws IOException;
+    }
+
     public record Scan(long frames, long completeBytes, long fileBytes) {
         public long incompleteBytes() {
             return fileBytes - completeBytes;
@@ -56,7 +60,17 @@ public final class RevisionJournal {
         }
     }
 
+    public static Scan inspectFrames(Path path, FrameVisitor visitor) throws IOException {
+        try (var file = FileChannel.open(path, StandardOpenOption.READ)) {
+            return scanFrames(file, visitor);
+        }
+    }
+
     private static Scan scan(FileChannel file, Visitor visitor) throws IOException {
+        return scanFrames(file, body -> visitor.observed(Revision.parse(FilesV1.parseCanonical(body))));
+    }
+
+    private static Scan scanFrames(FileChannel file, FrameVisitor visitor) throws IOException {
         var header = FilesV1.read(file, 0, HEADER);
         if (header.getInt() != MAGIC || header.getInt() != FilesV1.VERSION) {
             throw new IOException("unsupported revision journal header");
@@ -73,8 +87,7 @@ public final class RevisionJournal {
             if (size - position < (long) length + FilesV1.FRAME_OVERHEAD) break;
             try {
                 var contents = FilesV1.read(file, position + Integer.BYTES, length + Integer.BYTES);
-                byte[] bytes = FilesV1.openFrame(contents, length);
-                visitor.observed(Revision.parse(FilesV1.parseCanonical(bytes)));
+                visitor.observed(FilesV1.openFrame(contents, length));
             } catch (IOException | IllegalArgumentException damaged) {
                 throw new IOException("revision record at " + position + ": " + damaged.getMessage(), damaged);
             }

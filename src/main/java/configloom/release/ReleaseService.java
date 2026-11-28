@@ -14,6 +14,7 @@ import configloom.Problem;
 import configloom.resolve.DocumentResolver;
 import configloom.resolve.EffectiveDocument;
 import configloom.store.RevisionJournal;
+import configloom.template.CompiledTemplate;
 import configloom.template.TemplateProblem;
 
 import java.io.IOException;
@@ -52,7 +53,7 @@ public final class ReleaseService {
         this.boundary = boundary;
         this.metrics = metrics;
         this.clock = clock;
-        normalizer = new DraftNormalizer(catalog);
+        normalizer = new DraftNormalizer(catalog, CompiledTemplate::compile);
         resolver = new DocumentResolver(metrics, boundary, documentBytes);
         validator = new ReleaseValidator(resolver, catalog, metrics);
         for (var tenant : catalog.tenants()) tenants.put(tenant, new TenantHistory(tenant));
@@ -75,7 +76,12 @@ public final class ReleaseService {
     }
 
     public DraftPatch draft(TenantKey tenant, long base, Object edits) {
-        DraftPatch normalized = normalizer.normalize(tenant, base, edits);
+        DraftPatch normalized;
+        try {
+            normalized = normalizer.normalize(tenant, base, edits);
+        } catch (TemplateProblem invalid) {
+            throw new Problem(422, "INVALID_DRAFT", "draft template cannot be compiled", invalid.json());
+        }
         lock.lock();
         try {
             healthy();

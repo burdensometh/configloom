@@ -27,7 +27,7 @@ public record Revision(LayerSet material, CommandReceipt receipt) {
 
     public Map<String, Object> json() {
         if (receipt == null) throw new IllegalStateException("synthetic revision zero is not persisted");
-        return Json.object("version", 1, "material", material.json(), "receipt", receipt.stored());
+        return Json.object("version", 1, "material", material.stored(), "receipt", receipt.stored());
     }
 
     public static Revision parse(Object input) {

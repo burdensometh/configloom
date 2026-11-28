@@ -63,10 +63,19 @@ public final class LayerSet {
     }
 
     public Map<String, Object> json() {
+        return encode(false);
+    }
+
+    public Map<String, Object> stored() {
+        return encode(true);
+    }
+
+    private Map<String, Object> encode(boolean stored) {
         var layers = new ArrayList<>();
         for (var entry : scopes.entrySet()) {
             var definitions = new TreeMap<String, Object>();
-            entry.getValue().forEach((key, definition) -> definitions.put(key, definition.json()));
+            entry.getValue().forEach((key, definition) ->
+                    definitions.put(key, stored ? definition.stored() : definition.json()));
             layers.add(Json.object("scope", entry.getKey().json(), "definitions", definitions));
         }
         return Json.object("tenant", tenant.value(), "layers", layers);

@@ -37,7 +37,7 @@ public final class ReferenceGraph {
             String key = entry.getKey();
             Definition definition = entry.getValue();
             var parsed = definition.kind() == Definition.Kind.TEMPLATE
-                    ? TemplateParser.parse(key, (String) definition.value()) : null;
+                    ? CompiledTemplate.parse(key, definition) : null;
             Node node = new Node(definition, parsed);
             nodes.put(key, node);
             edges += node.dependencies().size();

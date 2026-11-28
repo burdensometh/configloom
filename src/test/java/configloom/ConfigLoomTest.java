@@ -44,6 +44,9 @@ public final class ConfigLoomTest {
                 new Case("one-data-root-owner", ConfigLoomTest::lock),
                 new Case("relay-replacement-keeps-offer", ConfigLoomTest::relay),
                 new Case("real-process-exit-at-revision-force", ProcessFault::verify),
+                new Case("compiled-template-mixed-document", CompiledFormat::mixedDocument),
+                new Case("compiled-template-on-real-v1", CompiledFormat::realV1Append),
+                new Case("migration-resume-and-identity", CompiledFormat::migration),
                 new Case("golden-v1-roundtrip-and-tail", Fixtures::check))) {
             if (filters.isEmpty() || filters.contains(test.name())) {
                 test.action().run();

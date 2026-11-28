@@ -9,13 +9,22 @@ import java.util.List;
 import java.util.Map;
 
 public final class DraftNormalizer {
+    public static final String COMPILED_KIND = "COMPILED_TEMPLATE";
+
+    @FunctionalInterface
+    public interface Compiler {
+        Definition compile(String key, String source);
+    }
+
     private static final int MAX_EDITS = 2048;
     private final ContextCatalog contexts;
+    private final Compiler compiler;
 
     private record Target(Scope scope, String key) {}
 
-    public DraftNormalizer(ContextCatalog contexts) {
+    public DraftNormalizer(ContextCatalog contexts, Compiler compiler) {
         this.contexts = contexts;
+        this.compiler = compiler;
     }
 
     public DraftPatch normalize(TenantKey tenant, long base, Object input) {
@@ -38,7 +47,7 @@ public final class DraftNormalizer {
         return new DraftPatch(tenant, base, edits, id);
     }
 
-    private static DraftPatch.Edit read(Object input) {
+    private DraftPatch.Edit read(Object input) {
         Map<String, Object> entry = Json.map(input);
         Json.fields(entry, "scope", "key", "op", "kind", "value");
         Scope scope = Scope.parse(entry.get("scope"));
@@ -46,6 +55,10 @@ public final class DraftNormalizer {
         var operation = DraftPatch.Operation.valueOf(Json.string(entry.get("op")));
         if (operation == DraftPatch.Operation.SET) {
             String kind = entry.containsKey("kind") ? Json.string(entry.get("kind")) : "LITERAL";
+            if (kind.equals(COMPILED_KIND)) {
+                var definition = compiler.compile(key, Json.string(Json.required(entry, "value")));
+                return new DraftPatch.Edit(scope, key, operation, definition);
+            }
             var definition = new Definition(Definition.Kind.valueOf(kind), Json.required(entry, "value"));
             return new DraftPatch.Edit(scope, key, operation, definition);
         }
