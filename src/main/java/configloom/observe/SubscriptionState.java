@@ -26,6 +26,10 @@ public record SubscriptionState(SubscriberKey subscriber, ContextKey context, Ob
         return cursor == null ? 0 : cursor.applied().sequence();
     }
 
+    public long pendingTargetRevision() {
+        return pending == null ? Long.MAX_VALUE : pending.revision();
+    }
+
     public SubscriptionState offer(Offer value) {
         if (pending != null) throw new IllegalStateException("offer already exists");
         return new SubscriptionState(subscriber, context, cursor, value);

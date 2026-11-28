@@ -51,6 +51,8 @@ public final class ClientMain {
                       explain TENANT ENV APP KEY [REVISION]
                       state TENANT SUBSCRIBER
                       watch-once TENANT ENV APP SUBSCRIBER APPLIED_FILE [WAIT_MS]
+                      watch-delta TENANT ENV APP SUBSCRIBER APPLIED_FILE [WAIT_MS]
+                      fetch TENANT SUBSCRIBER [delta]
                     """);
             return;
         }
@@ -113,22 +115,34 @@ public final class ClientMain {
             }
             case "watch-once" -> {
                 arity(args, 5, 6);
-                yield watch(client, args);
+                yield watch(client, args, false);
+            }
+            case "watch-delta" -> {
+                arity(args, 5, 6);
+                yield watch(client, args, true);
+            }
+            case "fetch" -> {
+                arity(args, 2, 3);
+                var key = new SubscriberKey(tenant(args), args[1]);
+                boolean delta = args.length == 3;
+                if (delta && !args[2].equals("delta")) throw new IllegalArgumentException("fetch qualifier must be \"delta\"");
+                yield delta ? client.fetchDelta(key) : client.fetch(key);
             }
             default -> throw new IllegalArgumentException("unknown command " + op);
         };
     }
 
-    private static Map<String, Object> watch(ConfigClient client, String[] args)
+    private static Map<String, Object> watch(ConfigClient client, String[] args, boolean delta)
             throws java.io.IOException, InterruptedException {
         var context = context(args);
         var key = new SubscriberKey(context.tenant(), args[3]);
         var file = new AppliedFile(Path.of(args[4]), key, context);
-        var watcher = new WatchingClient(client, key, context, file);
+        var watcher = new WatchingClient(client, key, context, file, delta);
         var result = watcher.applyNext(args.length == 6 ? number(args[5]) : 0);
         if (result.isEmpty()) return Json.object("status", "unchanged");
         var applied = result.orElseThrow();
-        return Json.object("status", "applied", "localWrite", applied.changedLocalSnapshot(),
+        return Json.object("status", "applied", "representation", delta ? "DELTA" : "FULL",
+                "localWrite", applied.changedLocalSnapshot(),
                 "offer", applied.delivery().offer().json(), "cursor", applied.receipt().cursor().json());
     }
 

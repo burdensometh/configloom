@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit;
 import static configloom.Support.*;
 
 public final class ConfigLoomTest {
-    private record Case(String name, Action action) {}
+    public record Case(String name, Action action) {}
 
     public static void main(String[] selected) throws Exception {
         var filters = List.of(selected);
@@ -43,6 +43,7 @@ public final class ConfigLoomTest {
                 new Case("registration-move-before-reply", ConfigLoomTest::registrationFailure),
                 new Case("one-data-root-owner", ConfigLoomTest::lock),
                 new Case("relay-replacement-keeps-offer", ConfigLoomTest::relay),
+                new Case("relay-carries-delta-negotiation", RelayDeltaCheck::main0),
                 new Case("real-process-exit-at-revision-force", ProcessFault::verify),
                 new Case("golden-v1-roundtrip-and-tail", Fixtures::check))) {
             if (filters.isEmpty() || filters.contains(test.name())) {

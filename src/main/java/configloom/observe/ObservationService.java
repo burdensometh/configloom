@@ -14,6 +14,7 @@ import configloom.store.ObservationStore;
 import java.io.IOException;
 import java.time.Clock;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -22,9 +23,28 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class ObservationService {
     private static final int MAX_SUBSCRIPTIONS = 8192;
 
-    public record Delivery(Offer offer, EffectiveDocument document) {
+    public record Delivery(Offer offer, EffectiveDocument document, DocumentDelta delta) {
+        public Delivery {
+            if (delta == null) {
+                Objects.requireNonNull(document, "full delivery requires a document");
+            } else {
+                if (document != null) throw new IllegalArgumentException("delta delivery carries no full document");
+                if (!delta.targetDigest().equals(offer.digest())
+                        || delta.targetRevision() != offer.revision()) {
+                    throw new IllegalArgumentException("delta target does not match offer");
+                }
+            }
+        }
+
+        public boolean deltaEncoded() {
+            return delta != null;
+        }
+
         public Map<String, Object> json() {
-            return Json.object("offer", offer.json(), "effective", document.json());
+            return delta == null
+                    ? Json.object("offer", offer.json(), "representation", "FULL",
+                            "effective", document.json())
+                    : Json.object("offer", offer.json(), "representation", "DELTA", "delta", delta.json());
         }
     }
 
@@ -131,12 +151,13 @@ public final class ObservationService {
         }
     }
 
-    public Optional<Delivery> poll(SubscriberKey key, long waitMs) throws IOException, InterruptedException {
+    public Optional<Delivery> poll(SubscriberKey key, long waitMs, boolean delta)
+            throws IOException, InterruptedException {
         Cell cell = require(key);
         long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs);
         while (true) {
             long version = signals.generation(key.tenant());
-            Delivery result = next(cell);
+            Delivery result = next(cell, delta);
             if (result != null) return Optional.of(result);
             long remaining = end - System.nanoTime();
             if (remaining <= 0) {
@@ -149,13 +170,43 @@ public final class ObservationService {
         }
     }
 
-    private Delivery next(Cell cell) throws IOException {
+    /**
+     * Re-fetches the current logical offer. A pending offer is always returned with its original
+     * token; otherwise the current head becomes the offered target. A delta-capable client receives
+     * a DELTA representation against its confirmed baseline whenever one exists, and a FULL
+     * representation (same token, same target) when the baseline is unavailable, so recovery still
+     * ends in a single acknowledgement of the target.
+     */
+    public Delivery fetch(SubscriberKey key, boolean delta) throws IOException {
+        Cell cell = require(key);
+        cell.lock.lock();
+        try {
+            cell.healthy();
+            SubscriptionState state = cell.state;
+            if (state.pending() != null) return deliver(cell, state.pending(), delta);
+            long head = releases.head(state.context().tenant());
+            if (state.cursor() != null) {
+                EffectiveDocument current = releases.effective(state.context(), head);
+                if (state.cursor().applied().revision() == head
+                        || state.cursor().applied().digest().equals(current.digest())) {
+                    // The confirmed cursor is already current: re-present it as a full delivery so
+                    // a client that lost its local snapshot can rebuild without a new offer or ACK.
+                    return new Delivery(state.cursor().applied(), current, null);
+                }
+            }
+            return Objects.requireNonNull(next(cell, delta));
+        } finally {
+            cell.lock.unlock();
+        }
+    }
+
+    private Delivery next(Cell cell, boolean delta) throws IOException {
         cell.lock.lock();
         try {
             cell.healthy();
             SubscriptionState state = cell.state;
             if (state.pending() != null) {
-                return new Delivery(state.pending(), checkedDocument(state.context(), state.pending()));
+                return deliver(cell, state.pending(), delta);
             }
             long head = releases.head(state.context().tenant());
             if (state.cursor() != null && state.cursor().applied().revision() == head) return null;
@@ -169,10 +220,39 @@ public final class ObservationService {
             persist(cell, state.offer(offer), ObservationStore.Change.OFFER);
             metrics.increment(Metrics.Count.OFFERS);
             boundary.at(Boundary.Point.OFFER_AFTER_DURABLE);
-            return new Delivery(offer, document);
+            return deliver(cell, offer, delta);
         } finally {
             cell.lock.unlock();
         }
+    }
+
+    private Delivery deliver(Cell cell, Offer offer, boolean delta) throws IOException {
+        if (offer == null) return null;
+        EffectiveDocument target = checkedDocument(cell.state.context(), offer);
+        if (!delta) return new Delivery(offer, target, null);
+        EffectiveDocument baseline = baseline(cell.state);
+        if (baseline == null) {
+            metrics.increment(Metrics.Count.DELTA_FALLBACKS);
+            return new Delivery(offer, target, null);
+        }
+        try {
+            DocumentDelta difference = DocumentDelta.between(baseline, target);
+            difference.requireMatches(offer, baseline, target);
+            metrics.increment(Metrics.Count.DELTA_DELIVERIES);
+            return new Delivery(offer, null, difference);
+        } catch (IllegalArgumentException mismatch) {
+            metrics.increment(Metrics.Count.DELTA_FALLBACKS);
+            return new Delivery(offer, target, null);
+        }
+    }
+
+    private EffectiveDocument baseline(SubscriptionState state) throws IOException {
+        if (state.cursor() == null) return null;
+        Offer applied = state.cursor().applied();
+        if (applied.revision() >= state.pendingTargetRevision()) return null;
+        EffectiveDocument baseline = checkedDocument(state.context(), applied);
+        if (!baseline.digest().equals(applied.digest())) return null;
+        return baseline;
     }
 
     private EffectiveDocument checkedDocument(ContextKey context, Offer offer) throws IOException {

@@ -4,6 +4,7 @@ import configloom.catalog.ContextKey;
 import configloom.catalog.Names;
 import configloom.catalog.TenantKey;
 import configloom.Json;
+import configloom.observe.DocumentDelta;
 import configloom.observe.Offer;
 import configloom.observe.ObservedCursor;
 import configloom.observe.SubscriberKey;
@@ -81,6 +82,42 @@ public final class ConfigClient implements AutoCloseable {
 
     public record Effective(long revision, String digest, Optional<Document> document) {}
     public record Delivery(Offer offer, Document document) {}
+
+    /**
+     * A v2 negotiated delivery. {@code delta} is present when the server encoded the change against
+     * the confirmed baseline; {@code document} is present on the first offer or whenever the server
+     * had to fall back to a full representation. Exactly one is non-empty and the offer identity is
+     * identical in both cases, so acknowledgement only ever targets the same logical offer once.
+     */
+    public record DeltaDelivery(Offer offer, Optional<DocumentDelta> delta, Optional<Document> document) {
+        public DeltaDelivery {
+            if (delta.isEmpty() == document.isEmpty()) {
+                throw new IllegalArgumentException("delivery must contain exactly one representation");
+            }
+        }
+
+        public boolean deltaEncoded() {
+            return delta.isPresent();
+        }
+
+        /** Rebuilds the target full document, verifying the negotiated target digest. */
+        public Document reconstruct(Document baseline) {
+            if (document.isPresent()) return document.orElseThrow();
+            if (baseline == null) throw new IllegalArgumentException("delta delivery requires a baseline document");
+            DocumentDelta change = delta.orElseThrow();
+            if (!change.baselineDigest().equals(baseline.digest())
+                    || change.baselineRevision() != baseline.revision()) {
+                throw new IllegalArgumentException("baseline does not match the negotiated delta");
+            }
+            Map<String, Object> rebuilt = change.applyTo(baseline.body);
+            return new Document(offer.revision(), offer.digest(), rebuilt);
+        }
+
+        public Delivery asFullDelivery(Document baseline) {
+            return new Delivery(offer, reconstruct(baseline));
+        }
+    }
+
     public record Ack(ObservedCursor cursor, boolean replayed) {}
 
     private record Reply(int status, Map<String, Object> body, java.net.http.HttpHeaders headers) {}
@@ -193,15 +230,74 @@ public final class ConfigClient implements AutoCloseable {
         return decoded(() -> {
             Reply reply = request(route(key) + "/poll?waitMs=" + waitMs, null, null, null, waitMs);
             if (reply.status() == 204) return Optional.empty();
-            Offer offer = Offer.parse(reply.body().get("offer"));
-            offer.verify(key);
+            return Optional.of(parseFullDelivery(key, reply));
+        });
+    }
+
+    public Optional<DeltaDelivery> pollDelta(SubscriberKey key, long waitMs)
+            throws IOException, InterruptedException {
+        if (waitMs < 0 || waitMs > 30_000) throw new IllegalArgumentException("poll wait outside 0..30000");
+        return decoded(() -> {
+            Reply reply = request(route(key) + "/poll?waitMs=" + waitMs + "&representation=delta",
+                    null, null, null, waitMs);
+            if (reply.status() == 204) return Optional.empty();
+            return Optional.of(parseDeltaDelivery(key, reply));
+        });
+    }
+
+    /** Re-fetches the current logical offer as a full representation, ignoring any local delta state. */
+    public Delivery fetch(SubscriberKey key) throws IOException, InterruptedException {
+        return decoded(() -> parseFullDelivery(key, get(route(key) + "/fetch")));
+    }
+
+    /**
+     * Re-fetches the current logical offer with delta negotiation. The same offer token is returned
+     * in either representation; a missing baseline on the client is repaired with a full body so the
+     * target still needs a single acknowledgement.
+     */
+    public DeltaDelivery fetchDelta(SubscriberKey key) throws IOException, InterruptedException {
+        return decoded(() -> parseDeltaDelivery(key, get(route(key) + "/fetch?representation=delta")));
+    }
+
+    private Delivery parseFullDelivery(SubscriberKey key, Reply reply) {
+        Offer offer = Offer.parse(reply.body().get("offer"));
+        offer.verify(key);
+        requireRepresentation(reply, "FULL");
+        Document document = Document.parse(reply.body().get("effective"));
+        if (offer.revision() != document.revision() || !offer.digest().equals(document.digest())
+                || !document.context().tenant().equals(key.tenant())) {
+            throw new IllegalArgumentException("offer and document identity differ");
+        }
+        return new Delivery(offer, document);
+    }
+
+    private DeltaDelivery parseDeltaDelivery(SubscriberKey key, Reply reply) {
+        Offer offer = Offer.parse(reply.body().get("offer"));
+        offer.verify(key);
+        String representation = Json.string(Json.map(reply.body()).get("representation"));
+        if (representation.equals("FULL")) {
             Document document = Document.parse(reply.body().get("effective"));
             if (offer.revision() != document.revision() || !offer.digest().equals(document.digest())
                     || !document.context().tenant().equals(key.tenant())) {
                 throw new IllegalArgumentException("offer and document identity differ");
             }
-            return Optional.of(new Delivery(offer, document));
-        });
+            return new DeltaDelivery(offer, Optional.empty(), Optional.of(document));
+        }
+        if (!representation.equals("DELTA")) {
+            throw new IllegalArgumentException("unknown delivery representation " + representation);
+        }
+        DocumentDelta delta = DocumentDelta.parse(reply.body().get("delta"));
+        if (delta.targetRevision() != offer.revision() || !delta.targetDigest().equals(offer.digest())) {
+            throw new IllegalArgumentException("delta target does not match offer");
+        }
+        return new DeltaDelivery(offer, Optional.of(delta), Optional.empty());
+    }
+
+    private static void requireRepresentation(Reply reply, String expected) {
+        String representation = Json.string(Json.map(reply.body()).get("representation"));
+        if (!representation.equals(expected)) {
+            throw new IllegalArgumentException("expected " + expected + " representation");
+        }
     }
 
     public Ack ack(SubscriberKey key, Offer offer) throws IOException, InterruptedException {

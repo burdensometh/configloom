@@ -46,7 +46,14 @@ public final class AppliedFile {
     // The application owns this path and serializes writes through this instance.
     public synchronized boolean apply(ConfigClient.Delivery incoming) throws IOException {
         verify(incoming.offer(), incoming.document());
-        Applied previous = read();
+        Applied previous;
+        try {
+            previous = read();
+        } catch (IOException corrupted) {
+            // The local baseline is torn or inconsistent: a strictly newer full recovery may replace it.
+            Files.deleteIfExists(path);
+            previous = null;
+        }
         if (previous != null) {
             if (previous.offer().equals(incoming.offer())) return false;
             if (previous.offer().sequence() >= incoming.offer().sequence()

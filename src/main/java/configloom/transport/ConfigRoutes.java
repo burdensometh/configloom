@@ -167,6 +167,7 @@ final class ConfigRoutes {
         }
         return switch (parts[5]) {
             case "poll" -> polls.poll(request, key);
+            case "fetch" -> polls.fetch(request, key);
             case "ack" -> ack(request, key);
             default -> throw unknown();
         };
