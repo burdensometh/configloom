@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 
 public final class LayerSet {
@@ -43,6 +44,10 @@ public final class LayerSet {
 
     public Map<String, Definition> layer(Scope scope) {
         return scopes.getOrDefault(scope, Map.of());
+    }
+
+    public Set<Scope> layerScopes() {
+        return scopes.keySet();
     }
 
     public LayerSet edit(DraftPatch draft) {

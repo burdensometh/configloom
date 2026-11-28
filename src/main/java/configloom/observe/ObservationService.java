@@ -71,7 +71,7 @@ public final class ObservationService {
         for (SubscriptionState state : store.load(MAX_SUBSCRIPTIONS)) {
             restore(state);
         }
-        releases.onActivation(signals::signal);
+        releases.onActivation(notice -> signals.signal(notice.activation(), notice.affected()));
     }
 
     private void restore(SubscriptionState state) throws IOException {
@@ -133,9 +133,21 @@ public final class ObservationService {
 
     public Optional<Delivery> poll(SubscriberKey key, long waitMs) throws IOException, InterruptedException {
         Cell cell = require(key);
+        ContextKey context;
+        cell.lock.lock();
+        try {
+            cell.healthy();
+            context = cell.state.context();
+        } finally {
+            cell.lock.unlock();
+        }
         long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs);
+        // Captured once for the whole call: any activation committed after this point advances
+        // the tenant generation, and the guard below forces one more empty-check before parking.
+        // This closes the gap between the null check and the wait registration even across
+        // spurious wakeups and repeated loop iterations.
+        long tenantVersion = signals.generation(key.tenant());
         while (true) {
-            long version = signals.generation(key.tenant());
             Delivery result = next(cell);
             if (result != null) return Optional.of(result);
             long remaining = end - System.nanoTime();
@@ -145,7 +157,16 @@ public final class ObservationService {
             }
             boundary.at(Boundary.Point.POLL_BEFORE_WAIT);
             remaining = end - System.nanoTime();
-            if (remaining > 0) signals.await(key.tenant(), version, remaining);
+            if (remaining <= 0) {
+                metrics.increment(Metrics.Count.EMPTY_POLLS);
+                return Optional.empty();
+            }
+            // Park on the context gate so a narrow activation on another application neither
+            // wakes this waiter nor recomputes its document. The tenant generation guard makes
+            // a change committed during the empty-check/register gap visible before waiting.
+            long contextVersion = signals.contextGeneration(context);
+            if (signals.generation(key.tenant()) != tenantVersion) continue;
+            signals.awaitContext(context, contextVersion, remaining);
         }
     }
 

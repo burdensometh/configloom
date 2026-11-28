@@ -21,6 +21,7 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -44,7 +45,7 @@ public final class ReleaseService {
     private final Metrics metrics;
     private final Clock clock;
     private volatile IOException fenced;
-    private volatile Consumer<Activation> notify = activation -> {};
+    private volatile Consumer<ChangeNotice> notify = notice -> {};
 
     public ReleaseService(ContextCatalog catalog, Path path, Boundary boundary, Metrics metrics,
                           Clock clock, int documentBytes) throws IOException {
@@ -70,7 +71,7 @@ public final class ReleaseService {
         history.install(revision);
     }
 
-    public void onActivation(Consumer<Activation> listener) {
+    public void onActivation(Consumer<ChangeNotice> listener) {
         notify = java.util.Objects.requireNonNull(listener);
     }
 
@@ -117,6 +118,7 @@ public final class ReleaseService {
         Names.id(key, "request key");
         String fingerprint = CommandReceipt.fingerprint(tenant.value(), kind, expectedHead, draftId, target);
         Result result;
+        Set<ContextKey> affected = Set.of();
         lock.lock();
         try {
             healthy();
@@ -135,15 +137,19 @@ public final class ReleaseService {
                 }
                 if (expectedHead == Long.MAX_VALUE) throw new Problem(507, "REVISION_LIMIT", "revision space exhausted");
                 LayerSet material = candidate(tenant, history, previous, kind, draftId, target);
-                result = persist(history, material, expectedHead, key, kind, draftId, target, fingerprint);
+                Revision committed = persist(history, material, expectedHead, key, kind, draftId, target, fingerprint);
+                affected = AffectedContexts.between(previous.material(), material, catalog);
+                result = new Result(committed.receipt(), false);
             }
         } finally {
             lock.unlock();
         }
 
         if (!result.replayed()) boundary.at(Boundary.Point.HEAD_BEFORE_NOTIFY);
-        // A replay can repair a notification lost after the durable head became visible.
-        notify.accept(result.receipt().activation());
+        // A replay can repair a notification lost after the durable head became visible; the
+        // tenant gate alone re-wakes every waiter, so no affected set is needed for replays.
+        notify.accept(new ChangeNotice(result.receipt().activation(),
+                result.replayed() ? Set.of() : affected));
         return result;
     }
 
@@ -157,8 +163,8 @@ public final class ReleaseService {
         return previous.material().edit(draft);
     }
 
-    private Result persist(TenantHistory history, LayerSet material, long parent, String key, Activation.Kind kind,
-                           String draftId, Long target, String fingerprint) throws IOException {
+    private Revision persist(TenantHistory history, LayerSet material, long parent, String key, Activation.Kind kind,
+                             String draftId, Long target, String fingerprint) throws IOException {
         long number = parent + 1;
         var checks = validator.check(material, number);
         if (!checks.valid()) {
@@ -180,7 +186,7 @@ public final class ReleaseService {
             throw failure;
         }
         metrics.increment(Metrics.Count.ACTIVATIONS);
-        return new Result(receipt, false);
+        return revision;
     }
 
     public EffectiveDocument effective(ContextKey context, Long number) throws IOException {

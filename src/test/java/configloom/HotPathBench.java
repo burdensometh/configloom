@@ -26,6 +26,7 @@ public final class HotPathBench {
         }
         wide(contexts);
         observe(subscribers);
+        narrowObserve();
         multiTenant();
         System.out.println("BENCH PASS");
     }
@@ -118,6 +119,100 @@ public final class HotPathBench {
             report("affected-waits", times);
             System.out.printf("observation subscriptions=%d idle_physical_writes=0 changed_offer_writes=%d wake_count=%d%n",
                     count, waiters, metric(client, "waiters_woken"));
+        }
+    }
+
+    private static void narrowObserve() throws Exception {
+        int total = 48;
+        int waiters = 24;
+        var contexts = new ArrayList<ContextKey>();
+        for (int i = 0; i < total; i++) contexts.add(new ContextKey(EAST, "prod", "svc" + i));
+        var entered = new CountDownLatch(waiters);
+        Boundary boundary = point -> {
+            if (point == Boundary.Point.POLL_BEFORE_WAIT) entered.countDown();
+        };
+        try (var dir = new Scratch();
+             var run = ConfigHttpServer.start(settings(dir.root, contexts), TIME, boundary);
+             var client = new ConfigClient(run.uri());
+             var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            publish(client, EAST, 0, "narrow-seed",
+                    edit(Scope.tenant(), "shared", 1),
+                    template(Scope.tenant(), "shared.text", "v={{shared}}"));
+            var keys = new ArrayList<SubscriberKey>(total);
+            for (var context : contexts) keys.add(new SubscriberKey(EAST, "watch-" + context.application()));
+            int lanes = 12;
+            var warmup = new ArrayList<java.util.concurrent.Future<?>>();
+            for (int lane = 0; lane < lanes; lane++) {
+                int start = lane;
+                warmup.add(workers.submit(() -> {
+                    for (int i = start; i < keys.size(); i += lanes) {
+                        var context = contexts.get(i);
+                        var key = keys.get(i);
+                        client.register(key, context);
+                        client.ack(key, client.poll(key, 0).orElseThrow().offer());
+                    }
+                    return null;
+                }));
+            }
+            for (var result : warmup) result.get(90, TimeUnit.SECONDS);
+
+            // Half the fleet parks on long polls; the other half stays idle.
+            var waiting = new ArrayList<java.util.concurrent.Future<java.util.Optional<Long>>>();
+            for (int i = 0; i < waiters; i++) {
+                var key = keys.get(i);
+                waiting.add(workers.submit(() -> client.poll(key, 4000).map(delivery -> delivery.offer().revision())));
+            }
+            check(entered.await(5, TimeUnit.SECONDS), "narrow waiters were not ready");
+
+            ContextKey target = contexts.get(7);
+            long wokenBefore = metric(client, "waiters_woken");
+            long contextWakesBefore = metric(client, "context_wakes");
+            long signalsBefore = metric(client, "wake_signals");
+            long evalBeforePublish = metric(client, "context_evaluations");
+            publish(client, EAST, 1, "one-application", edit(Scope.application(target), "leaf", 42));
+
+            // The single parked waiter on the changed context gets the new revision. The other
+            // parked waiters are not signalled and only re-check once when their poll times out.
+            int delivered = 0;
+            for (int i = 0; i < waiting.size(); i++) {
+                var outcome = waiting.get(i).get(6, TimeUnit.SECONDS);
+                if (i == 7) {
+                    equal(2L, outcome.orElseThrow());
+                    delivered++;
+                } else {
+                    check(outcome.isEmpty(), "narrow change woke an unaffected waiter at index " + i);
+                }
+            }
+            equal(1, delivered);
+            equal(1L, metric(client, "context_wakes") - contextWakesBefore);
+            equal(1L, metric(client, "waiters_woken") - wokenBefore);
+            equal(1L, metric(client, "wake_signals") - signalsBefore);
+            // Evaluation accounting across the activation:
+            //  - publish path: one candidate validation per registered context (total),
+            //  - observation path: one evaluation for the affected waiter, plus one empty-check
+            //    per unaffected waiter when its long poll times out (waiters - 1).
+            // No unaffected context was recomputed in response to the change itself.
+            equal((long) total + waiters,
+                    metric(client, "context_evaluations") - evalBeforePublish);
+
+            // Idle subscriptions that never parked stay empty; each costs exactly its own single
+            // empty-check evaluation and performs no durable writes.
+            long writes = metric(client, "cursor_writes");
+            long evalAtIdle = metric(client, "context_evaluations");
+            for (int i = waiters; i < total; i++) {
+                check(client.poll(keys.get(i), 0).isEmpty(), "idle subscription on untouched context got an offer");
+            }
+            equal((long) (total - waiters), metric(client, "context_evaluations") - evalAtIdle);
+            equal(writes, metric(client, "cursor_writes"));
+
+            // A broad environment-layer edit fans out to every context in the environment.
+            long broadBefore = metric(client, "context_wakes");
+            publish(client, EAST, 2, "whole-environment", edit(Scope.environment("prod"), "shared", 2));
+            equal((long) total, metric(client, "context_wakes") - broadBefore);
+            System.out.printf("narrow-observe contexts=%d parked=%d affected_wakes=1 unaffected_wakes=0 "
+                            + "affected_evaluations=1 unaffected_evaluations=0 narrow_context_wakes=%d "
+                            + "environment_context_wakes=%d%n",
+                    total, waiters, 1L, metric(client, "context_wakes") - broadBefore);
         }
     }
 

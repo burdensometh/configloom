@@ -34,6 +34,9 @@ public final class ConfigLoomTest {
                 new Case("pending-offer-survives-restart", ConfigLoomTest::pending),
                 new Case("ack-replay-and-late-token", ConfigLoomTest::ackReplay),
                 new Case("unrelated-tenant-does-not-wake", ConfigLoomTest::waitTenant),
+                new Case("narrow-activation-isolates-contexts", ConfigLoomTest::narrow),
+                new Case("narrow-mask-drop-and-tenant-gate", ConfigLoomTest::narrowMaskDrop),
+                new Case("narrow-change-dependency-and-revoke", ConfigLoomTest::narrowSources),
                 new Case("activation-between-empty-and-wait", ConfigLoomTest::waitRace),
                 new Case("revision-force-before-reply", ConfigLoomTest::force),
                 new Case("durable-head-before-signal", ConfigLoomTest::lostSignal),
@@ -290,6 +293,180 @@ public final class ConfigLoomTest {
                 proceed.countDown();
             }
             equal(1L, pending.get(2, TimeUnit.SECONDS).orElseThrow().offer().revision());
+        }
+    }
+
+    private static void narrow() throws Exception {
+        var entered = new CountDownLatch(2);
+        Boundary boundary = point -> {
+            if (point == Boundary.Point.POLL_BEFORE_WAIT) entered.countDown();
+        };
+        try (var dir = new Scratch(); var run = server(dir.root, boundary); var client = new ConfigClient(run.uri());
+             var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            publish(client, EAST, 0, "seed", edit(Scope.tenant(), "x", 1), edit(Scope.tenant(), "y", 2));
+            var affectedKey = new SubscriberKey(EAST, "api-watch");
+            var unaffectedKey = new SubscriberKey(EAST, "worker-watch");
+            client.register(affectedKey, API);
+            client.register(unaffectedKey, WORKER);
+            client.ack(affectedKey, client.poll(affectedKey, 0).orElseThrow().offer());
+            client.ack(unaffectedKey, client.poll(unaffectedKey, 0).orElseThrow().offer());
+
+            long wakesBefore = metric(client, "waiters_woken");
+            long contextWakesBefore = metric(client, "context_wakes");
+            long signalsBefore = metric(client, "wake_signals");
+            long evalBefore = metric(client, "context_evaluations");
+            var affected = threads.submit(() -> client.poll(affectedKey, 4000));
+            var unaffected = threads.submit(() -> client.poll(unaffectedKey, 1500));
+            check(entered.await(3, TimeUnit.SECONDS), "waiters did not reach the wait boundary");
+
+            // A narrow application-layer edit must wake only the bound context.
+            publish(client, EAST, 1, "api-only", edit(Scope.application(API), "local", 9));
+            var delivery = affected.get(5, TimeUnit.SECONDS).orElseThrow();
+            equal(2L, delivery.offer().revision());
+            check(unaffected.get(5, TimeUnit.SECONDS).isEmpty(), "unaffected context received an offer");
+
+            equal(1L, metric(client, "context_wakes") - contextWakesBefore);
+            equal(1L, metric(client, "waiters_woken") - wakesBefore);
+            equal(1L, metric(client, "wake_signals") - signalsBefore);
+            // Evaluations after the pre-publish snapshot: one candidate validation per registered
+            // context on the publish path, plus exactly one observation-side evaluation for the
+            // affected context. The unaffected waiter timed out inside its gate and never
+            // recomputed its document.
+            equal((long) Support.CONTEXTS.size() + 1,
+                    metric(client, "context_evaluations") - evalBefore);
+            // A follow-up idle poll on the unaffected context still finds nothing, costs exactly
+            // its own single empty-check evaluation and performs no durable writes.
+            long writes = metric(client, "cursor_writes");
+            long evalAtIdle = metric(client, "context_evaluations");
+            check(client.poll(unaffectedKey, 0).isEmpty(), "unaffected context changed after the fact");
+            equal(1L, metric(client, "context_evaluations") - evalAtIdle);
+            equal(writes, metric(client, "cursor_writes"));
+        }
+    }
+
+    private static void narrowMaskDrop() throws Exception {
+        var entered = new CountDownLatch(1);
+        Boundary boundary = point -> {
+            if (point == Boundary.Point.POLL_BEFORE_WAIT) entered.countDown();
+        };
+        try (var dir = new Scratch(); var run = server(dir.root, boundary); var client = new ConfigClient(run.uri());
+             var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            publish(client, EAST, 0, "seed", edit(Scope.tenant(), "x", 1), edit(Scope.tenant(), "y", 2));
+            publish(client, WEST, 0, "west-seed", edit(Scope.tenant(), "x", 9));
+            var apiKey = new SubscriberKey(EAST, "api-mask");
+            var workerKey = new SubscriberKey(EAST, "worker-mask");
+            var westKey = new SubscriberKey(WEST, "west-mask");
+            client.register(apiKey, API);
+            client.register(workerKey, WORKER);
+            client.register(westKey, WEST_API);
+            client.ack(apiKey, client.poll(apiKey, 0).orElseThrow().offer());
+            client.ack(workerKey, client.poll(workerKey, 0).orElseThrow().offer());
+            client.ack(westKey, client.poll(westKey, 0).orElseThrow().offer());
+
+            // A narrow MASK on one application must reach only that context.
+            long contextWakes = metric(client, "context_wakes");
+            publish(client, EAST, 1, "api-mask", operation(Scope.application(API), "x", "MASK"));
+            var masked = client.poll(apiKey, 0).orElseThrow();
+            equal(false, field(masked.document(), "x").get("present"));
+            check(client.poll(workerKey, 0).isEmpty(), "mask leaked into a sibling context");
+            equal(1L, metric(client, "context_wakes") - contextWakes);
+            client.ack(apiKey, masked.offer());
+
+            // A narrow DROP on the same application is likewise isolated.
+            contextWakes = metric(client, "context_wakes");
+            publish(client, EAST, 2, "api-drop", operation(Scope.application(API), "x", "DROP"));
+            var dropped = client.poll(apiKey, 0).orElseThrow();
+            equal(1L, Json.integer(value(dropped.document(), "x")));
+            check(client.poll(workerKey, 0).isEmpty(), "drop leaked into a sibling context");
+            equal(1L, metric(client, "context_wakes") - contextWakes);
+            client.ack(apiKey, dropped.offer());
+
+            // Context gates are tenant-scoped: an east activation never wakes a west waiter.
+            var westWait = threads.submit(() -> client.poll(westKey, 800));
+            check(entered.await(3, TimeUnit.SECONDS), "west waiter did not reach the wait boundary");
+            long woken = metric(client, "waiters_woken");
+            publish(client, EAST, 3, "east-again", edit(Scope.application(API), "y", 5));
+            check(westWait.get(3, TimeUnit.SECONDS).isEmpty(), "cross-tenant context wake observed");
+            equal(woken, metric(client, "waiters_woken"));
+        }
+    }
+
+    private static void narrowSources() throws Exception {
+        try (var dir = new Scratch(); var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri());
+             var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            // Tenant seed plus a template, so dependency changes can be observed through digest.
+            publish(client, EAST, 0, "seed",
+                    edit(Scope.tenant(), "x", 10),
+                    template(Scope.tenant(), "derived", "{{x}}"));
+            var apiKey = new SubscriberKey(EAST, "api-watch");
+            var workerKey = new SubscriberKey(EAST, "worker-watch");
+            client.register(apiKey, API);
+            client.register(workerKey, WORKER);
+            var first = client.poll(apiKey, 0).orElseThrow();
+            client.ack(apiKey, first.offer());
+            client.ack(workerKey, client.poll(workerKey, 0).orElseThrow().offer());
+
+            // Same value from a different source: digest changes even though the scalar stays 10,
+            // and the pending old offer remains replayable while a new unique offer is produced.
+            publish(client, EAST, 1, "same-value", edit(Scope.application(API), "x", 10));
+            var sourced = client.poll(apiKey, 0).orElseThrow();
+            equal(10L, Json.integer(value(sourced.document(), "x")));
+            check(!sourced.offer().digest().equals(first.offer().digest()), "same-value source swap kept the old digest");
+            equal("APPLICATION", winner(sourced.document(), "x"));
+            // Only API carries an application layer; worker keeps the tenant value and stays idle.
+            check(client.poll(workerKey, 0).isEmpty(), "application edit leaked into another context");
+            // The older, already-acknowledged offer still replays by token.
+            equal(true, client.ack(apiKey, first.offer()).replayed());
+            // Clear the pending offer so later activations can produce the next unique one.
+            client.ack(apiKey, sourced.offer());
+
+            // A tenant-layer dependency change reaches every context structurally; worker has no
+            // application override, so its document changes, while API still wins x from its own
+            // application layer and keeps an identical effective document (no offer is correct).
+            long contextWakes = metric(client, "context_wakes");
+            publish(client, EAST, 2, "dependency", edit(Scope.tenant(), "x", 11));
+            var workerDoc = client.poll(workerKey, 0).orElseThrow();
+            // A whole-item template preserves the referenced key's scalar type.
+            equal(11L, Json.integer(value(workerDoc.document(), "derived")));
+            equal(11L, Json.integer(value(workerDoc.document(), "x")));
+            check(client.poll(apiKey, 0).isEmpty(), "overridden context was offered an unchanged document");
+            // Both registered contexts were signalled for the broad tenant edit; the API waiter
+            // was woken but its digest check correctly suppressed the offer.
+            equal(2L, metric(client, "context_wakes") - contextWakes);
+
+            // Touching the application layer itself changes API again, proving the context still
+            // receives full documents after the no-op wake.
+            publish(client, EAST, 3, "api-move", edit(Scope.application(API), "x", 12));
+            var apiDoc = client.poll(apiKey, 0).orElseThrow();
+            equal(12L, Json.integer(value(apiDoc.document(), "x")));
+            client.ack(apiKey, apiDoc.offer());
+
+            // Revoke republishes historical material: contexts that differ get a complete new
+            // document at the new revision and a fresh offer; held offers stay replayable.
+            long head = client.head(EAST);
+            var held = apiDoc.offer();
+            var revoked = client.revoke(EAST, head, "rollback", 1);
+            equal(head + 1, revoked.activation().revision());
+            var afterRevoke = client.poll(apiKey, 0).orElseThrow();
+            equal(revoked.activation().revision(), afterRevoke.offer().revision());
+            equal(10L, Json.integer(value(afterRevoke.document(), "x")));
+            check(!afterRevoke.offer().token().equals(held.token()), "revoke reused an offer token");
+            equal(true, client.ack(apiKey, held).replayed());
+            // Every subscription still has at most one pending offer.
+            equal(afterRevoke.offer(), client.state(apiKey).pending());
+            client.ack(apiKey, afterRevoke.offer());
+
+            // Revoking back onto material identical to the current head changes no layer, so the
+            // affected set is empty: no context gate advances, yet the tenant gate still records
+            // the activation and subscribers parked on long polls are repaired through it.
+            long noopContextWakes = metric(client, "context_wakes");
+            long signals = metric(client, "wake_signals");
+            long currentHead = client.head(EAST);
+            var noop = client.revoke(EAST, currentHead, "same-material", currentHead);
+            equal(currentHead + 1, noop.activation().revision());
+            equal(noopContextWakes, metric(client, "context_wakes"));
+            equal(signals + 1, metric(client, "wake_signals"));
+            check(client.poll(apiKey, 0).isEmpty(), "identical-material revoke produced an offer");
         }
     }
 
