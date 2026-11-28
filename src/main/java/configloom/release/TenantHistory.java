@@ -8,13 +8,24 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.NavigableMap;
 import java.util.TreeMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 final class TenantHistory {
     private final NavigableMap<Long, Revision> revisions = new TreeMap<>();
     private final HashMap<String, CommandReceipt> receipts = new HashMap<>();
+    /**
+     * Guards this tenant's head, receipts and material. One lock per tenant lets unrelated tenants
+     * validate and reach the shared journal concurrently, which is what makes group commit
+     * effective, while same-tenant commands still compare-and-swap one at a time.
+     */
+    private final ReentrantLock lock = new ReentrantLock();
 
     TenantHistory(TenantKey tenant) {
         revisions.put(0L, new Revision(LayerSet.empty(tenant), null));
+    }
+
+    ReentrantLock lock() {
+        return lock;
     }
 
     Revision head() {

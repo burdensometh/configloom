@@ -54,8 +54,12 @@ final class Support {
     }
 
     static Settings settings(Path data, List<ContextKey> contexts) throws IOException {
+        return settings(data, contexts, true);
+    }
+
+    static Settings settings(Path data, List<ContextKey> contexts, boolean groupCommit) throws IOException {
         return new Settings(InetAddress.getByName("127.0.0.1"), 0, data, new ContextCatalog(contexts),
-                1024 * 1024, 2 * 1024 * 1024, 128, 64, 5000);
+                1024 * 1024, 2 * 1024 * 1024, 128, 64, 5000, groupCommit);
     }
 
     static ConfigHttpServer server(Path data, Boundary boundary) throws IOException {

@@ -49,6 +49,7 @@ public final class StorageMain {
     private static Settings settings(String[] args) throws IOException {
         Settings source = Settings.load(Path.of(args[1]));
         return args.length == 2 ? source : new Settings(source.host(), source.port(), Path.of(args[2]), source.catalog(),
-                source.bodyLimit(), source.documentLimit(), source.workerLimit(), source.waiterLimit(), source.pollLimitMs());
+                source.bodyLimit(), source.documentLimit(), source.workerLimit(), source.waiterLimit(),
+                source.pollLimitMs(), source.groupCommit());
     }
 }

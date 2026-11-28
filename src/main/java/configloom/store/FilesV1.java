@@ -61,6 +61,11 @@ final class FilesV1 {
         while (bytes.hasRemaining()) target.write(bytes);
     }
 
+    static void write(FileChannel target, ByteBuffer bytes, long position) throws IOException {
+        long written = 0;
+        while (bytes.hasRemaining()) written += target.write(bytes, position + written);
+    }
+
     static ByteBuffer read(FileChannel source, long offset, int length) throws IOException {
         ByteBuffer buffer = ByteBuffer.allocate(length);
         while (buffer.hasRemaining()) {

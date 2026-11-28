@@ -26,7 +26,9 @@ public final class ProcessFault {
         Path marker = Path.of(args[2]);
         Boundary blocking = observed -> {
             if (observed != point) return;
-            Files.writeString(marker, point.name(), StandardCharsets.UTF_8);
+            Path pending = Files.createTempFile(marker.getParent(), ".hit-", ".tmp");
+            Files.writeString(pending, point.name(), StandardCharsets.UTF_8);
+            Files.move(pending, marker, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
             try {
                 new CountDownLatch(1).await();
             } catch (InterruptedException error) {

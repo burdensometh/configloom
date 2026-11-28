@@ -126,25 +126,65 @@ public final class HotPathBench {
         int rounds = 8;
         var contexts = new ArrayList<ContextKey>();
         for (int i = 0; i < tenants; i++) contexts.add(new ContextKey(new TenantKey("tenant" + i), "prod", "api"));
+        // The same concurrent workload against the legacy one-force-per-activation journal and against
+        // the grouped journal, so the reported counts are directly comparable.
+        Run solo = concurrentPublishes(contexts, rounds, true);
+        Run grouped = concurrentPublishes(contexts, rounds, false);
+        long commits = (long) tenants * rounds;
+        equal(commits, grouped.activations());
+        equal(commits, solo.activations());
+        equal(commits, solo.forces());
+        check(grouped.forces() < solo.forces(), "group commit did not reduce forced syncs");
+        check(grouped.synced(), "grouped journal did not report its records durable");
+        System.out.printf("multitenant-activation tenants=%d commits=%d "
+                        + "solo_forces=%d solo_p50_ms=%.3f solo_p99_ms=%.3f "
+                        + "grouped_forces=%d grouped_batches=%d grouped_p50_ms=%.3f grouped_p99_ms=%.3f "
+                        + "elapsed_solo_ms=%.2f elapsed_grouped_ms=%.2f%n",
+                tenants, commits,
+                solo.forces(), solo.latency(0.5), solo.latency(0.99),
+                grouped.forces(), grouped.batches(), grouped.latency(0.5), grouped.latency(0.99),
+                solo.elapsedMs(), grouped.elapsedMs());
+    }
+
+    private record Run(long activations, long forces, long batches, long records, List<Long> times, long elapsedNanos) {
+        boolean synced() {
+            return records == activations && activations > 0;
+        }
+
+        double latency(double percentile) {
+            var ordered = times.stream().sorted().toList();
+            return at(ordered, percentile);
+        }
+
+        double elapsedMs() {
+            return elapsedNanos / 1_000_000d;
+        }
+    }
+
+    private static Run concurrentPublishes(List<ContextKey> contexts, int rounds, boolean legacy) throws Exception {
         try (var dir = new Scratch();
-             var run = ConfigHttpServer.start(settings(dir.root, contexts), TIME, Boundary.NONE);
+             var run = ConfigHttpServer.start(settings(dir.root, contexts, !legacy), TIME, Boundary.NONE);
              var client = new ConfigClient(run.uri()); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             long start = System.nanoTime();
-            var active = new ArrayList<java.util.concurrent.Future<Long>>();
+            var active = new ArrayList<java.util.concurrent.Future<List<Long>>>();
             for (var key : contexts) {
                 active.add(workers.submit(() -> {
+                    var times = new ArrayList<Long>();
                     for (int i = 0; i < rounds; i++) {
+                        long t = System.nanoTime();
                         equal((long) i + 1, publish(client, key.tenant(), i, "r" + i,
                                 edit(Scope.tenant(), "index", i)).activation().revision());
+                        times.add(System.nanoTime() - t);
                     }
-                    return client.head(key.tenant());
+                    return times;
                 }));
             }
-            for (var task : active) equal((long) rounds, task.get(10, TimeUnit.SECONDS));
-            long forces = metric(client, "revision_forces");
-            equal((long) tenants * rounds, forces);
-            System.out.printf("multitenant-activation tenants=%d commits=%d forces=%d elapsed_ms=%.2f%n",
-                    tenants, tenants * rounds, forces, (System.nanoTime() - start) / 1_000_000d);
+            var times = new ArrayList<Long>();
+            for (var task : active) times.addAll(task.get(30, TimeUnit.SECONDS));
+            long elapsed = System.nanoTime() - start;
+            for (var key : contexts) equal((long) rounds, client.head(key.tenant()));
+            return new Run(metric(client, "activations"), metric(client, "revision_forces"),
+                    metric(client, "commit_batches"), metric(client, "revision_records"), times, elapsed);
         }
     }
 

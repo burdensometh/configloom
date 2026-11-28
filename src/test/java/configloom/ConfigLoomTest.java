@@ -4,6 +4,7 @@ import configloom.catalog.Scope;
 import configloom.observe.SubscriberKey;
 import configloom.store.AppliedFile;
 import configloom.transport.ConfigClient;
+import configloom.transport.ConfigHttpServer;
 import configloom.transport.LoopbackRelay;
 
 import java.io.IOException;
@@ -30,6 +31,9 @@ public final class ConfigLoomTest {
                 new Case("candidate-context-error-aggregation", ConfigLoomTest::candidate),
                 new Case("conditional-publish-and-receipt", ConfigLoomTest::publishReplay),
                 new Case("concurrent-compare-and-swap", ConfigLoomTest::compete),
+                new Case("concurrent-tenants-share-one-sync", ConfigLoomTest::groups),
+                new Case("one-success-per-predecessor-under-batching", ConfigLoomTest::samePredecessor),
+                new Case("cross-tenant-batch-crash-is-all-or-nothing", ConfigLoomTest::batchCrash),
                 new Case("revoke-source-only-and-etag", ConfigLoomTest::revokeSource),
                 new Case("pending-offer-survives-restart", ConfigLoomTest::pending),
                 new Case("ack-replay-and-late-token", ConfigLoomTest::ackReplay),
@@ -179,6 +183,110 @@ public final class ConfigLoomTest {
         } catch (ConfigClient.Rejected error) {
             equal("HEAD_CHANGED", error.code());
             return false;
+        }
+    }
+
+    /**
+     * Independent tenants publishing at the same time must all succeed, and when their activations
+     * overlap they should share a single durable sync instead of forcing once each.
+     */
+    private static void groups() throws Exception {
+        int tenants = 8;
+        int rounds = 6;
+        var contexts = new java.util.ArrayList<configloom.catalog.ContextKey>();
+        for (int i = 0; i < tenants; i++) {
+            contexts.add(new configloom.catalog.ContextKey(new configloom.catalog.TenantKey("g" + i), "prod", "api"));
+        }
+        try (var dir = new Scratch();
+             var run = ConfigHttpServer.start(settings(dir.root, contexts), TIME, Boundary.NONE);
+             var client = new ConfigClient(run.uri()); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var active = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+            for (var key : contexts) {
+                active.add(workers.submit(() -> {
+                    for (int i = 0; i < rounds; i++) {
+                        equal((long) i + 1, publish(client, key.tenant(), i, "r" + i,
+                                edit(Scope.tenant(), "index", i)).activation().revision());
+                    }
+                    return null;
+                }));
+            }
+            for (var task : active) task.get(30, TimeUnit.SECONDS);
+            long commits = metric(client, "activations");
+            long forces = metric(client, "revision_forces");
+            long batches = metric(client, "commit_batches");
+            long records = metric(client, "revision_records");
+            equal((long) tenants * rounds, commits);
+            equal(commits, records);
+            check(forces <= commits, "forces exceeded commits");
+            check(batches == forces, "each batch should force exactly once");
+            if (forces >= commits) throw new AssertionError("group commit did not coalesce any sync");
+            for (var key : contexts) equal((long) rounds, client.head(key.tenant()));
+        }
+    }
+
+    /**
+     * An unconfirmed activation whose force did not finish must recover to a complete commit or to
+     * nothing at all, and a command that did return a receipt must replay to that same receipt, even
+     * when another tenant's activation was in flight in the same journal. Here one tenant commits
+     * cleanly, then a second tenant is cut at the force boundary; after restart each tenant is at a
+     * whole revision, the committed command replays, and the unconfirmed one can be redone.
+     */
+    private static void batchCrash() throws Exception {
+        try (var dir = new Scratch()) {
+            var fault = new Fault();
+            String committedDraft;
+            String uncertainDraft;
+            try (var run = server(dir.root, fault); var client = new ConfigClient(run.uri())) {
+                committedDraft = client.draft(EAST, 0, List.of(edit(Scope.tenant(), "x", 1)));
+                client.publish(EAST, 0, "east-clean", committedDraft);
+                uncertainDraft = client.draft(WEST, 0, List.of(edit(Scope.tenant(), "y", 2)));
+                fault.arm(Boundary.Point.REVISION_BEFORE_FORCE);
+                reject("IO_FAILURE", () -> client.publish(WEST, 0, "west-uncertain", uncertainDraft));
+                reject("RELEASE_FENCED", () -> client.head(WEST));
+            }
+            try (var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri())) {
+                // East's confirmed activation survived whole; its replay returns the original receipt.
+                equal(1L, client.head(EAST));
+                var replay = client.publish(EAST, 0, "east-clean", committedDraft);
+                equal(true, replay.replayed());
+                equal(1L, replay.activation().revision());
+                equal(1L, Json.integer(value(document(client, API, null), "x")));
+                // West is either fully committed or wholly absent, never a torn revision.
+                long westHead = client.head(WEST);
+                check(westHead == 0 || westHead == 1, "west recovered to a partial revision");
+                equal(westHead == 1, client.publish(WEST, 0, "west-uncertain", uncertainDraft).replayed());
+                equal(1L, client.head(WEST));
+                equal(2L, Json.integer(value(document(client, WEST_API, null), "y")));
+            }
+        }
+    }
+
+
+    /**
+     * Two commands in one tenant that both expect the same predecessor can only succeed one way:
+     * exactly one activates, the other observes the changed head. Unrelated tenants publishing
+     * meanwhile still succeed. Exercises batching and per-tenant CAS together.
+     */
+    private static void samePredecessor() throws Exception {
+        try (var dir = new Scratch(); var run = server(dir.root, Boundary.NONE);
+             var a = new ConfigClient(run.uri()); var b = new ConfigClient(run.uri());
+             var other = new ConfigClient(run.uri()); var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            String x = a.draft(EAST, 0, List.of(edit(Scope.tenant(), "x", 1)));
+            String y = b.draft(EAST, 0, List.of(edit(Scope.tenant(), "x", 2)));
+            var westDraft = other.draft(WEST, 0, List.of(edit(Scope.tenant(), "y", 9)));
+            var latch = new CountDownLatch(1);
+            var eastFirst = threads.submit(() -> race(a, x, "first", latch));
+            var eastSecond = threads.submit(() -> race(b, y, "second", latch));
+            var west = threads.submit(() -> {
+                latch.await();
+                return other.publish(WEST, 0, "west", westDraft).activation().revision();
+            });
+            latch.countDown();
+            equal(1, (eastFirst.get(10, TimeUnit.SECONDS) ? 1 : 0) + (eastSecond.get(10, TimeUnit.SECONDS) ? 1 : 0));
+            equal(1L, west.get(10, TimeUnit.SECONDS));
+            equal(1, a.history(EAST, 1, 4).size());
+            equal(1L, a.head(EAST));
+            equal(1L, other.head(WEST));
         }
     }
 

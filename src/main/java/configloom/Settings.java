@@ -15,10 +15,10 @@ import java.util.Properties;
 import java.util.Set;
 
 public record Settings(InetAddress host, int port, Path data, ContextCatalog catalog, int bodyLimit,
-                       int documentLimit, int workerLimit, int waiterLimit, long pollLimitMs) {
+                       int documentLimit, int workerLimit, int waiterLimit, long pollLimitMs, boolean groupCommit) {
     private static final Set<String> PROPERTIES = Set.of(
             "listen.host", "listen.port", "data.dir", "request.max.bytes", "document.max.bytes",
-            "requests.max.concurrent", "polls.max.concurrent", "poll.max.ms");
+            "requests.max.concurrent", "polls.max.concurrent", "poll.max.ms", "revisions.group.commit");
 
     public Settings {
         if (!host.isLoopbackAddress()) throw new IllegalArgumentException("listen.host must be loopback");
@@ -53,7 +53,18 @@ public record Settings(InetAddress host, int port, Path data, ContextCatalog cat
                 integer(properties, "listen.port", 7490), Path.of(properties.getProperty("data.dir", "var/configloom")),
                 new ContextCatalog(contexts), integer(properties, "request.max.bytes", 1_048_576),
                 integer(properties, "document.max.bytes", 2_097_152), integer(properties, "requests.max.concurrent", 128),
-                integer(properties, "polls.max.concurrent", 96), integer(properties, "poll.max.ms", 15_000));
+                integer(properties, "polls.max.concurrent", 96), integer(properties, "poll.max.ms", 15_000),
+                bool(properties, "revisions.group.commit", true));
+    }
+
+    private static boolean bool(Properties properties, String key, boolean fallback) {
+        String value = properties.getProperty(key);
+        if (value == null) return fallback;
+        return switch (value.strip()) {
+            case "true" -> true;
+            case "false" -> false;
+            default -> throw new IllegalArgumentException(key + " must be true or false");
+        };
     }
 
     private static void readContexts(ArrayList<ContextKey> results, TenantKey tenant, String property) {
