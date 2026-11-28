@@ -19,7 +19,8 @@ public final class ConfigLoom implements AutoCloseable {
 
     private ConfigLoom(DataRoot root, Settings settings, Clock clock, Boundary boundary) throws IOException {
         this.root = root;
-        releases = new ReleaseService(settings.catalog(), root.journal(), boundary, metrics, clock, settings.documentLimit());
+        releases = new ReleaseService(settings.catalog(), root.journal(), root.contracts(), boundary, metrics, clock,
+                settings.documentLimit());
         var store = new ObservationStore(root.observations(), boundary, metrics);
         observations = new ObservationService(releases, store, settings.catalog(), clock, boundary, metrics);
         root.initializeMarker();

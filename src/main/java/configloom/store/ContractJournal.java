@@ -1,0 +1,104 @@
+package configloom.store;
+
+import configloom.Boundary;
+import configloom.Json;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Map;
+
+/**
+ * Append-only durable log of tenant contract versions, framed like the revision journal.
+ * An incomplete final frame is truncated at open; a CRC-damaged complete frame fails the open.
+ */
+public final class ContractJournal {
+    public interface Visitor {
+        void observed(Map<String, Object> record) throws IOException;
+    }
+
+    public record Scan(long frames, long completeBytes, long fileBytes) {
+        public long incompleteBytes() {
+            return fileBytes - completeBytes;
+        }
+    }
+
+    public static final int MAX_RECORD = 1024 * 1024;
+    private static final int HEADER = 8;
+    private static final int MAGIC = 0x434C4B31;
+
+    private final Path path;
+    private final Boundary boundary;
+    private long end;
+
+    public ContractJournal(Path path, Boundary boundary, Visitor visitor) throws IOException {
+        this.path = path;
+        this.boundary = boundary;
+        if (!Files.exists(path)) {
+            byte[] header = ByteBuffer.allocate(HEADER).putInt(MAGIC).putInt(FilesV1.VERSION).array();
+            FilesV1.replace(path, header, () -> {});
+        }
+        try (var file = FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            Scan result = scan(file, visitor);
+            if (result.incompleteBytes() > 0) {
+                file.truncate(result.completeBytes());
+                file.force(true);
+            }
+            end = result.completeBytes();
+        }
+    }
+
+    public static Scan inspect(Path path, Visitor visitor) throws IOException {
+        try (var file = FileChannel.open(path, StandardOpenOption.READ)) {
+            return scan(file, visitor);
+        }
+    }
+
+    private static Scan scan(FileChannel file, Visitor visitor) throws IOException {
+        var header = FilesV1.read(file, 0, HEADER);
+        if (header.getInt() != MAGIC || header.getInt() != FilesV1.VERSION) {
+            throw new IOException("unsupported contract journal header");
+        }
+        long size = file.size();
+        long position = HEADER;
+        long records = 0;
+        while (position < size) {
+            if (size - position < Integer.BYTES) break;
+            int length = FilesV1.read(file, position, Integer.BYTES).getInt();
+            if (length <= 0 || length > MAX_RECORD) {
+                throw new IOException("invalid contract record length at " + position);
+            }
+            if (size - position < (long) length + FilesV1.FRAME_OVERHEAD) break;
+            try {
+                var contents = FilesV1.read(file, position + Integer.BYTES, length + Integer.BYTES);
+                byte[] bytes = FilesV1.openFrame(contents, length);
+                visitor.observed(Json.map(FilesV1.parseCanonical(bytes)));
+            } catch (IOException | IllegalArgumentException damaged) {
+                throw new IOException("contract record at " + position + ": " + damaged.getMessage(), damaged);
+            }
+            position += length + FilesV1.FRAME_OVERHEAD;
+            records++;
+        }
+        if (file.size() != size) throw new IOException("contract journal changed during scan");
+        return new Scan(records, position, size);
+    }
+
+    public void append(byte[] record) throws IOException {
+        if (record.length == 0 || record.length > MAX_RECORD) {
+            throw new IllegalArgumentException("contract exceeds maximum disk format frame");
+        }
+        byte[] frame = FilesV1.frame(record);
+        try (var file = FileChannel.open(path, StandardOpenOption.WRITE)) {
+            if (file.size() != end) throw new IOException("contract journal length changed unexpectedly");
+            file.position(end);
+            FilesV1.write(file, ByteBuffer.wrap(frame));
+            boundary.at(Boundary.Point.CONTRACT_BEFORE_FORCE);
+            file.force(true);
+            end += frame.length;
+            boundary.at(Boundary.Point.CONTRACT_AFTER_FORCE);
+        }
+    }
+}

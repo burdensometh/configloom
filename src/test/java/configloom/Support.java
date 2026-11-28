@@ -74,6 +74,11 @@ final class Support {
         return Json.object("scope", scope.json(), "key", name, "op", op);
     }
 
+    static Map<String, Object> rule(Scope scope, String key, String existence, String type, Object min, Object max) {
+        return Json.object("context", scope.json(), "key", key, "existence", existence, "type", type,
+                "min", min, "max", max);
+    }
+
     static ConfigClient.Published publish(ConfigClient client, TenantKey tenant, long base, String key,
                                           Object... edits) throws Exception {
         String draft = client.draft(tenant, base, List.of(edits));

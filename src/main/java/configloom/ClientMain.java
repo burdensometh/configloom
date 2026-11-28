@@ -47,6 +47,8 @@ public final class ClientMain {
                       preview TENANT DRAFT
                       activate TENANT EXPECTED_HEAD REQUEST_KEY DRAFT
                       revoke TENANT EXPECTED_HEAD REQUEST_KEY TARGET
+                      contract TENANT [VERSION]
+                      contract-set TENANT RULE_ARRAY_JSON_FILE
                       get TENANT ENV APP [REVISION]
                       explain TENANT ENV APP KEY [REVISION]
                       state TENANT SUBSCRIBER
@@ -90,6 +92,18 @@ public final class ClientMain {
             case "preview" -> {
                 arity(args, 2, 2);
                 yield client.preview(tenant(args), args[1]);
+            }
+            case "contract" -> {
+                arity(args, 1, 2);
+                yield client.contract(tenant(args), args.length == 2 ? number(args[1]) : null);
+            }
+            case "contract-set" -> {
+                arity(args, 2, 2);
+                try (var source = Files.newInputStream(Path.of(args[1]))) {
+                    byte[] rules = source.readNBytes(4 * 1024 * 1024 + 1);
+                    if (rules.length > 4 * 1024 * 1024) throw new IllegalArgumentException("rule file too large");
+                    yield client.registerContract(tenant(args), Json.array(Json.parse(rules)));
+                }
             }
             case "activate", "revoke" -> {
                 arity(args, 4, 4);

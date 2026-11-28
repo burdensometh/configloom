@@ -25,10 +25,12 @@ import java.util.TreeMap;
 
 public final class StorageAudit {
     public record TenantReport(String tenant, long head, long publications, long revocations,
-                               int contexts, int subscriptions, int confirmed, int pending) {
+                               int contexts, int subscriptions, int confirmed, int pending,
+                               int contracts, long activeContract) {
         Map<String, Object> json() {
             return Json.object("tenant", tenant, "head", head, "publications", publications, "revocations", revocations,
-                    "contexts", contexts, "subscriptions", subscriptions, "confirmed", confirmed, "pending", pending);
+                    "contexts", contexts, "subscriptions", subscriptions, "confirmed", confirmed, "pending", pending,
+                    "contracts", contracts, "activeContract", activeContract);
         }
     }
 
@@ -76,6 +78,7 @@ public final class StorageAudit {
         Path data = settings.data();
         Path cursorDirectory = data.resolve("subscriptions");
         var journal = load();
+        var contracts = ContractLedger.inspect(data.resolve("contracts.v1.log"), settings.catalog());
         for (var tenant : histories.values()) {
             Revision head = tenant.head();
             for (ContextKey context : settings.catalog().contexts(head.tenant())) {
@@ -88,9 +91,11 @@ public final class StorageAudit {
         var report = totals.entrySet().stream().map(entry -> {
             TenantKey tenant = entry.getKey();
             Counts count = entry.getValue();
+            var active = contracts.active(tenant);
             return new TenantReport(tenant.value(), histories.get(tenant).head().number(),
                     count.publications, count.revocations, settings.catalog().contexts(tenant).size(),
-                    count.subscriptions, count.confirmed, count.pending);
+                    count.subscriptions, count.confirmed, count.pending,
+                    contracts.versions(tenant), active == null ? 0 : active.version());
         }).toList();
         try (var fileTree = Files.walk(cursorDirectory, 2)) {
             long temporary = fileTree.filter(Files::isRegularFile)

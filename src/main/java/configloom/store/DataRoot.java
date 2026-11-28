@@ -51,6 +51,10 @@ public final class DataRoot implements AutoCloseable {
         return path.resolve("revisions.v1.log");
     }
 
+    public Path contracts() {
+        return path.resolve("contracts.v1.log");
+    }
+
     public Path observations() {
         return path.resolve("subscriptions");
     }

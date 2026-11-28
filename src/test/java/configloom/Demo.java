@@ -8,6 +8,7 @@ import configloom.transport.WatchingClient;
 
 import java.net.URI;
 import java.nio.file.Path;
+import java.util.List;
 
 import static configloom.Support.*;
 
@@ -64,6 +65,24 @@ public final class Demo {
                     replay.delivery().offer().revision(), follow.delivery().offer().revision(),
                     Json.integer(value(follow.delivery().document(), "timeout")),
                     winner(follow.delivery().document(), "timeout"), frontB.state(west).cursor().applied().revision());
+
+            var contracted = admin.registerContract(EAST, List.of(
+                    rule(Scope.tenant(), "timeout", "REQUIRED", "NUMBER", 1, 1000)));
+            var contractBody = Json.map(contracted.get("contract"));
+            System.out.printf("contract version=%s rules=%d replayed=%s%n",
+                    contractBody.get("version"), Json.array(contractBody.get("rules")).size(), contracted.get("replayed"));
+            String excessive = admin.draft(EAST, 4, List.of(edit(Scope.environment("prod"), "timeout", 5000)));
+            var denied = Json.map(Json.array(admin.preview(EAST, excessive).get("issues")).getFirst());
+            var detail = Json.map(denied.get("explanation"));
+            System.out.printf("contract-denied context=%s code=%s actual=%s source=%s%n",
+                    Json.map(denied.get("context")).get("app"), detail.get("code"),
+                    Json.stringify(detail.get("actual")),
+                    Json.string(Json.map(Json.map(Json.map(detail.get("source")).get("winner")).get("scope")).get("kind")));
+            reject("CONTRACT_VIOLATION", () -> admin.publish(EAST, 4, "excessive", excessive));
+            equal(4L, admin.head(EAST));
+            var bounded = publish(admin, EAST, 4, "bounded", edit(Scope.environment("prod"), "timeout", 30));
+            System.out.printf("contract-adjudicated revision=%d contractVersion=%d%n",
+                    bounded.activation().revision(), bounded.activation().contract().version());
         }
         System.out.println("DEMO PASS");
     }

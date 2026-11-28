@@ -47,6 +47,8 @@ final class ConfigRoutes {
             case "revoke" -> revoke(request, tenant);
             case "effective" -> effective(request, tenant);
             case "explain" -> explain(request, tenant);
+            case "contracts" -> createContract(request, tenant);
+            case "contract" -> readContract(request, tenant);
             default -> throw unknown();
         };
     }
@@ -108,6 +110,24 @@ final class ConfigRoutes {
     private static Response commit(configloom.release.ReleaseService.Result result) {
         return Response.json(result.replayed() ? 200 : 201, result.json())
                 .with("ETag", Response.revisionTag(result.receipt().activation().revision()));
+    }
+
+    private Response createContract(Request request, TenantKey tenant) throws IOException {
+        request.requireMethod("POST");
+        request.queryFields();
+        var body = request.jsonBody();
+        Json.fields(body, "rules");
+        var registration = loom.releases().registerContract(tenant, body.get("rules"));
+        return Response.json(registration.replayed() ? 200 : 201, registration.json());
+    }
+
+    private Response readContract(Request request, TenantKey tenant) {
+        request.requireMethod("GET");
+        request.queryFields("version");
+        String version = request.query("version");
+        var contract = loom.releases().contract(tenant,
+                version == null ? null : Request.unsigned(version, "version"));
+        return Response.json(200, Json.object("contract", contract.json()));
     }
 
     private Response effective(Request request, TenantKey tenant) throws IOException {

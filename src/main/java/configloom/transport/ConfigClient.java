@@ -117,6 +117,23 @@ public final class ConfigClient implements AutoCloseable {
         return get(route(tenant) + "/preview?draft=" + Names.digest(id)).body();
     }
 
+    public Map<String, Object> registerContract(TenantKey tenant, List<?> rules) throws IOException, InterruptedException {
+        return decoded(() -> {
+            Reply reply = post(route(tenant) + "/contracts", Json.object("rules", rules), null);
+            var contract = Json.map(reply.body().get("contract"));
+            Names.digest(Json.string(contract.get("digest")));
+            return reply.body();
+        });
+    }
+
+    public Map<String, Object> contract(TenantKey tenant, Long version) throws IOException, InterruptedException {
+        return decoded(() -> {
+            Reply reply = get(route(tenant) + "/contract" + (version == null ? "" : "?version=" + version));
+            Names.digest(Json.string(Json.map(reply.body().get("contract")).get("digest")));
+            return reply.body();
+        });
+    }
+
     public Published publish(TenantKey tenant, long previous, String request, String draft)
             throws IOException, InterruptedException {
         return commit(tenant, "/activate", previous, request, Json.object("requestKey", request, "draft", draft));

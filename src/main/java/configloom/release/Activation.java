@@ -3,11 +3,12 @@ package configloom.release;
 import configloom.catalog.Names;
 import configloom.catalog.TenantKey;
 import configloom.Json;
+import configloom.contract.ContractRef;
 
 import java.util.Map;
 
 public record Activation(TenantKey tenant, long revision, long parent, Kind kind, Long targetRevision,
-                         String draftId, String material, long atMs) {
+                         String draftId, String material, ContractRef contract, long atMs) {
     public enum Kind { PUBLISH, REVOKE }
 
     public Activation {
@@ -25,16 +26,19 @@ public record Activation(TenantKey tenant, long revision, long parent, Kind kind
 
     public Map<String, Object> json() {
         return Json.object("tenant", tenant.value(), "revision", revision, "parent", parent, "kind", kind.name(),
-                "target", targetRevision, "draft", draftId, "material", material, "atMs", atMs);
+                "target", targetRevision, "draft", draftId, "material", material,
+                "contract", contract == null ? null : contract.json(), "atMs", atMs);
     }
 
     public static Activation parse(Object input) {
         var data = Json.map(input);
-        Json.fields(data, "tenant", "revision", "parent", "kind", "target", "draft", "material", "atMs");
+        Json.fields(data, "tenant", "revision", "parent", "kind", "target", "draft", "material", "contract", "atMs");
         return new Activation(new TenantKey(Json.string(data.get("tenant"))), Json.integer(data.get("revision")),
                 Json.integer(data.get("parent")), Kind.valueOf(Json.string(data.get("kind"))),
                 data.get("target") == null ? null : Json.integer(data.get("target")),
                 data.get("draft") == null ? null : Json.string(data.get("draft")),
-                Json.string(data.get("material")), Json.integer(data.get("atMs")));
+                Json.string(data.get("material")),
+                data.get("contract") == null ? null : ContractRef.parse(data.get("contract")),
+                Json.integer(data.get("atMs")));
     }
 }

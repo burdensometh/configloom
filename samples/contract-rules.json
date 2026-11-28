@@ -1,0 +1,5 @@
+[
+  {"context":{"kind":"TENANT"},"key":"timeout","existence":"REQUIRED","type":"NUMBER","min":1,"max":60000},
+  {"context":{"kind":"TENANT"},"key":"timeout.text","existence":"OPTIONAL","type":"STRING"},
+  {"context":{"kind":"APPLICATION","env":"prod","app":"api"},"key":"internal.disabled","existence":"ABSENT"}
+]

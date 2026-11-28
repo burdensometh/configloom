@@ -11,6 +11,7 @@ import configloom.Boundary;
 import configloom.Json;
 import configloom.Metrics;
 import configloom.Problem;
+import configloom.contract.Contract;
 import configloom.resolve.DocumentResolver;
 import configloom.resolve.EffectiveDocument;
 import configloom.store.RevisionJournal;
@@ -40,13 +41,14 @@ public final class ReleaseService {
     private final DraftShelf drafts = new DraftShelf();
     private final ReentrantLock lock = new ReentrantLock();
     private final RevisionJournal journal;
+    private final ContractLedger contracts;
     private final Boundary boundary;
     private final Metrics metrics;
     private final Clock clock;
     private volatile IOException fenced;
     private volatile Consumer<Activation> notify = activation -> {};
 
-    public ReleaseService(ContextCatalog catalog, Path path, Boundary boundary, Metrics metrics,
+    public ReleaseService(ContextCatalog catalog, Path path, Path contractsPath, Boundary boundary, Metrics metrics,
                           Clock clock, int documentBytes) throws IOException {
         this.catalog = catalog;
         this.boundary = boundary;
@@ -57,8 +59,9 @@ public final class ReleaseService {
         validator = new ReleaseValidator(resolver, catalog, metrics);
         for (var tenant : catalog.tenants()) tenants.put(tenant, new TenantHistory(tenant));
         journal = new RevisionJournal(path, boundary, metrics, this::restore);
+        contracts = new ContractLedger(contractsPath, catalog, boundary, metrics);
         for (var history : tenants.values()) {
-            if (!validator.check(history.head().material(), history.head().number()).valid()) {
+            if (!validator.check(history.head().material(), history.head().number(), null).valid()) {
                 throw new IOException("current release cannot resolve configured contexts for " + history.head().tenant().value());
             }
         }
@@ -90,16 +93,45 @@ public final class ReleaseService {
     public ReleaseValidator.Summary preview(TenantKey tenant, String draftId) throws IOException {
         LayerSet candidate;
         long base;
+        Contract active;
         lock.lock();
         try {
             healthy();
             DraftPatch draft = drafts.require(tenant, draftId);
             base = draft.base();
             candidate = history(tenant).require(base).material().edit(draft);
+            active = contracts.active(tenant);
         } finally {
             lock.unlock();
         }
-        return validator.check(candidate, base);
+        return validator.check(candidate, base, active);
+    }
+
+    public ContractLedger.Registration registerContract(TenantKey tenant, Object rules) throws IOException {
+        lock.lock();
+        try {
+            healthy();
+            history(tenant);
+            try {
+                return contracts.register(tenant, rules, Math.max(0, clock.millis()));
+            } catch (IOException failure) {
+                fenced = failure;
+                throw failure;
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public Contract contract(TenantKey tenant, Long version) {
+        lock.lock();
+        try {
+            healthy();
+            history(tenant);
+            return contracts.find(tenant, version);
+        } finally {
+            lock.unlock();
+        }
     }
 
     public Result publish(TenantKey tenant, long expectedHead, String key, String draft) throws IOException {
@@ -160,12 +192,17 @@ public final class ReleaseService {
     private Result persist(TenantHistory history, LayerSet material, long parent, String key, Activation.Kind kind,
                            String draftId, Long target, String fingerprint) throws IOException {
         long number = parent + 1;
-        var checks = validator.check(material, number);
+        Contract active = contracts.active(material.tenant());
+        var checks = validator.check(material, number, active);
         if (!checks.valid()) {
-            throw new Problem(422, "INVALID_CANDIDATE", "candidate cannot resolve all contexts", checks.json());
+            boolean breached = checks.contractViolations() > 0;
+            if (breached) metrics.increment(Metrics.Count.CONTRACT_VIOLATIONS);
+            throw new Problem(422, breached ? "CONTRACT_VIOLATION" : "INVALID_CANDIDATE",
+                    breached ? "candidate violates the active contract" : "candidate cannot resolve all contexts",
+                    checks.json());
         }
         var activation = new Activation(material.tenant(), number, parent, kind, target, draftId, material.digest(),
-                Math.max(0, clock.millis()));
+                active == null ? null : active.ref(), Math.max(0, clock.millis()));
         var receipt = new CommandReceipt(key, fingerprint, activation);
         var revision = new Revision(material, receipt);
         byte[] bytes = Json.bytes(revision.json());
