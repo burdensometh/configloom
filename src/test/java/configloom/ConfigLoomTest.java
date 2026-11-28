@@ -27,6 +27,8 @@ public final class ConfigLoomTest {
                 new Case("json-canonical-exact", ConfigLoomTest::json),
                 new Case("layer-mask-drop-null-isolation", ConfigLoomTest::layers),
                 new Case("structured-source-graph", ConfigLoomTest::graph),
+                new Case("optional-reference-fallback", ConfigLoomTest::fallback),
+                new Case("optional-reference-still-rejects", ConfigLoomTest::fallbackRejects),
                 new Case("candidate-context-error-aggregation", ConfigLoomTest::candidate),
                 new Case("conditional-publish-and-receipt", ConfigLoomTest::publishReplay),
                 new Case("concurrent-compare-and-swap", ConfigLoomTest::compete),
@@ -108,6 +110,107 @@ public final class ConfigLoomTest {
             var explanation = Json.map(client.explain(API, 1L, "b").get("field"));
             var dependencies = Json.array(Json.map(explanation.get("origin")).get("dependencies"));
             equal(List.of("a", "base"), dependencies.stream().map(item -> Json.map(item).get("key")).toList());
+        }
+    }
+
+    private static void fallback() throws Exception {
+        try (var dir = new Scratch(); var running = server(dir.root, Boundary.NONE);
+             var client = new ConfigClient(running.uri())) {
+            publish(client, EAST, 0, "optional",
+                    edit(Scope.tenant(), "present.null", null),
+                    edit(Scope.tenant(), "hidden", true),
+                    template(Scope.tenant(), "missing", "{{absent ?? fallback}}"),
+                    template(Scope.tenant(), "quoted", "{{absent ?? \"text\"}}"),
+                    template(Scope.tenant(), "typed", "{{absent ?? 7}}"),
+                    template(Scope.tenant(), "nully", "{{present.null ?? 7}}"),
+                    template(Scope.tenant(), "masked", "{{hidden ?? 5}}"),
+                    operation(Scope.application(API), "hidden", "MASK"),
+                    template(Scope.tenant(), "mixed", "v={{absent ?? 3}}:{{base}}"),
+                    edit(Scope.tenant(), "base", 9),
+                    template(Scope.tenant(), "present", "{{base ?? 1}}"),
+                    template(Scope.tenant(), "nested", "n={{absent ?? 1}}"),
+                    template(Scope.tenant(), "outer", "{{nested}}"),
+                    template(Scope.tenant(), "single", "{{absent?:x}}"),
+                    template(Scope.tenant(), "shell", "{{absent:-y}}"),
+                    template(Scope.tenant(), "pipe", "{{absent | z}}"),
+                    template(Scope.tenant(), "marked", "{{?absent ?? m}}"),
+                    template(Scope.tenant(), "plain", "{{base}}"),
+                    template(Scope.tenant(), "escaped", "\\{{absent ?? 1}}"));
+            var doc = document(client, API, 1L);
+            equal("fallback", value(doc, "missing"));
+            equal("text", value(doc, "quoted"));
+            equal(7L, Json.integer(value(doc, "typed")));
+            equal(true, field(doc, "nully").get("present"));
+            equal(null, value(doc, "nully"));
+            equal(5L, Json.integer(value(doc, "masked")));
+            equal("v=3:9", value(doc, "mixed"));
+            equal(9L, Json.integer(value(doc, "present")));
+            equal("n=1", value(doc, "nested"));
+            equal("n=1", value(doc, "outer"));
+            equal("x", value(doc, "single"));
+            equal("y", value(doc, "shell"));
+            equal("z", value(doc, "pipe"));
+            equal("m", value(doc, "marked"));
+            var outer = Json.map(Json.map(client.explain(API, 1L, "outer").get("field")).get("origin"));
+            equal(1, Json.array(outer.get("fallbacks")).size());
+            equal("{{absent ?? 1}}", value(doc, "escaped"));
+            equal(9L, Json.integer(value(doc, "plain")));
+
+            var missing = Json.map(Json.map(client.explain(API, 1L, "missing").get("field")).get("origin"));
+            check(Json.array(missing.get("dependencies")).isEmpty(), "missing reference became a dependency");
+            var missingFallbacks = Json.array(missing.get("fallbacks"));
+            equal(1, missingFallbacks.size());
+            equal("absent", Json.map(missingFallbacks.getFirst()).get("key"));
+            equal("MISSING", Json.map(missingFallbacks.getFirst()).get("reason"));
+
+            var masked = Json.map(Json.map(client.explain(API, 1L, "masked").get("field")).get("origin"));
+            check(Json.array(masked.get("dependencies")).isEmpty(), "masked reference became a dependency");
+            var maskedFallback = Json.map(Json.array(masked.get("fallbacks")).getFirst());
+            equal("hidden", maskedFallback.get("key"));
+            equal("MASKED", maskedFallback.get("reason"));
+            check(maskedFallback.containsKey("definition"), "masked fallback should carry the masking definition");
+
+            var nully = Json.map(Json.map(client.explain(API, 1L, "nully").get("field")).get("origin"));
+            check(!nully.containsKey("fallbacks"), "explicit null should not fall back");
+            equal(1, Json.array(nully.get("dependencies")).size());
+
+            var plain = Json.map(Json.map(client.explain(API, 1L, "plain").get("field")).get("origin"));
+            check(!plain.containsKey("fallbacks"), "plain reference gained fallback provenance");
+        }
+    }
+
+    private static void fallbackRejects() throws Exception {
+        try (var dir = new Scratch(); var running = server(dir.root, Boundary.NONE);
+             var client = new ConfigClient(running.uri())) {
+            // A cycle survives even when both sides declare a fallback.
+            String cyclic = client.draft(EAST, 0, List.of(
+                    template(Scope.tenant(), "a", "{{b ?? 1}}"),
+                    template(Scope.tenant(), "b", "{{a ?? 2}}")));
+            var cyclicIssue = Json.map(Json.array(client.preview(EAST, cyclic).get("issues")).getFirst());
+            equal("REFERENCE_CYCLE", Json.map(cyclicIssue.get("explanation")).get("code"));
+            reject("INVALID_CANDIDATE", () -> client.publish(EAST, 0, "cycle", cyclic));
+            equal(0L, client.head(EAST));
+
+            // A fallback does not hide a non-scalar reference either.
+            String nonScalar = client.draft(EAST, 0, List.of(
+                    edit(Scope.tenant(), "structured", List.of(1, 2)),
+                    template(Scope.tenant(), "a", "{{structured ?? 1}}")));
+            var nonScalarIssue = Json.map(Json.array(client.preview(EAST, nonScalar).get("issues")).getFirst());
+            equal("NON_SCALAR_REFERENCE", Json.map(nonScalarIssue.get("explanation")).get("code"));
+            reject("INVALID_CANDIDATE", () -> client.publish(EAST, 0, "non-scalar", nonScalar));
+            equal(0L, client.head(EAST));
+
+            // A non-scalar fallback is a syntax error.
+            String arrayFallback = client.draft(EAST, 0, List.of(
+                    template(Scope.tenant(), "a", "{{absent ?? [1, 2]}}")));
+            var syntaxIssue = Json.map(Json.array(client.preview(EAST, arrayFallback).get("issues")).getFirst());
+            equal("TEMPLATE_SYNTAX", Json.map(syntaxIssue.get("explanation")).get("code"));
+
+            // Only once legal material is submitted does the head advance.
+            var good = publish(client, EAST, 0, "legal",
+                    template(Scope.tenant(), "a", "{{absent ?? 1}}"));
+            equal(1L, good.activation().revision());
+            equal(1L, Json.integer(value(document(client, API, null), "a")));
         }
     }
 

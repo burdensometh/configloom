@@ -9,6 +9,7 @@ import configloom.template.ReferenceEvaluator;
 import configloom.template.ReferenceGraph;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -37,12 +38,18 @@ public final class DocumentResolver {
         winners.forEach((key, winner) -> {
             var source = ref(key, winner);
             if (winner.definition().kind() == Definition.Kind.MASK) {
-                fields.put(key, new EffectiveDocument.Field(true, null, new Origin(source, java.util.List.of())));
+                fields.put(key, new EffectiveDocument.Field(true, null, new Origin(source, List.of())));
                 return;
             }
             var resolved = values.get(key);
             var references = resolved.trace().stream().map(name -> ref(name, winners.get(name))).toList();
-            fields.put(key, new EffectiveDocument.Field(false, resolved.data(), new Origin(source, references)));
+            var fallbacks = resolved.fallbacks().stream()
+                    .map(fallback -> new Origin.FallbackRef(fallback.key(), fallback.reason(),
+                            fallback.reason() == ReferenceEvaluator.FallbackReason.MASKED
+                                    ? ref(fallback.key(), winners.get(fallback.key())) : null))
+                    .toList();
+            fields.put(key, new EffectiveDocument.Field(false, resolved.data(),
+                    new Origin(source, references, fallbacks)));
         });
         return new EffectiveDocument(context, revision, fields, byteLimit);
     }
