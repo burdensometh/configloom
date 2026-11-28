@@ -21,6 +21,9 @@ cli=(java -cp build/configloom.jar configloom.ClientMain http://127.0.0.1:7490)
 # 将命令输出的 draft 摘要传入后续操作
 "${cli[@]}" preview east DRAFT
 "${cli[@]}" activate east 0 first DRAFT
+# 多个草稿作为集合整体激活，成员顺序无关，成员互补引用
+"${cli[@]}" preview east DRAFT_A DRAFT_B
+"${cli[@]}" activate east 1 bundle DRAFT_A DRAFT_B
 "${cli[@]}" get east prod api
 "${cli[@]}" explain east prod api timeout
 "${cli[@]}" watch-once east prod api local-api /tmp/configloom-applied.json
@@ -32,6 +35,7 @@ cli=(java -cp build/configloom.jar configloom.ClientMain http://127.0.0.1:7490)
 ## 配置与订阅
 
 - 作用域优先级为应用覆盖环境、环境覆盖租户。SET null 是可见的 JSON 值，MASK 有来源且隐藏低层值，DROP 会移除当前层定义。
+- 同一租户、同一前驱的多个草稿可组成集合一次激活。集合先合并编辑再整体求值，单独缺少引用的草稿可以互补；同作用域同键出现不同编辑时整次激活被拒绝并报告冲突。集合身份与成员顺序无关，重发相同集合返回原收据，成员改变则冲突。
 - 模板只引用同一上下文的获胜键。整项 `{{key}}` 保留标量类型，混合文本按规范文本渲染。数组和对象允许作为字面值。模版图中的掩蔽、缺键、非标量、环及超预算会使候选被拒绝，仓中保留逐上下文的解释。
 - 条件读取的 ETag 表示有效文档摘要。它包含类型、来源和掩蔽标志，激活号由独立响应头返回。来源从应用层改回环境层时，即使值相同，摘要也会变。
 - 订阅绑定完整上下文。代理先持久化 offer，客户端收到内容并持久应用后才 ACK。重新连接时返还原目标修订与摘要。最新 ACK 可重放，过期令牌不会推回水位。无待确认时允许合并中间修订。两个观察客户端可按不同速度收敛。

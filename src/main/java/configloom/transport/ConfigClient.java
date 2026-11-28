@@ -114,17 +114,43 @@ public final class ConfigClient implements AutoCloseable {
     }
 
     public Map<String, Object> preview(TenantKey tenant, String id) throws IOException, InterruptedException {
-        return get(route(tenant) + "/preview?draft=" + Names.digest(id)).body();
+        return preview(tenant, List.of(id));
+    }
+
+    public Map<String, Object> preview(TenantKey tenant, List<String> ids) throws IOException, InterruptedException {
+        return get(route(tenant) + "/preview" + draftQuery(ids)).body();
     }
 
     public Published publish(TenantKey tenant, long previous, String request, String draft)
             throws IOException, InterruptedException {
-        return commit(tenant, "/activate", previous, request, Json.object("requestKey", request, "draft", draft));
+        return publish(tenant, previous, request, List.of(draft));
+    }
+
+    public Published publish(TenantKey tenant, long previous, String request, List<String> drafts)
+            throws IOException, InterruptedException {
+        return commit(tenant, "/activate", previous, request, draftBody(request, drafts));
     }
 
     public Published revoke(TenantKey tenant, long previous, String request, long target)
             throws IOException, InterruptedException {
         return commit(tenant, "/revoke", previous, request, Json.object("requestKey", request, "target", target));
+    }
+
+    /** One digest keeps the {@code draft} field; a set is sent as a {@code drafts} array. */
+    private static Map<String, Object> draftBody(String request, List<String> drafts) {
+        if (drafts == null || drafts.isEmpty()) throw new IllegalArgumentException("activation requires a draft");
+        if (drafts.size() == 1) {
+            return Json.object("requestKey", request, "draft", Names.digest(drafts.getFirst()));
+        }
+        return Json.object("requestKey", request,
+                "drafts", drafts.stream().map(Names::digest).toList());
+    }
+
+    private static String draftQuery(List<String> drafts) {
+        if (drafts == null || drafts.isEmpty()) throw new IllegalArgumentException("preview requires a draft");
+        if (drafts.size() == 1) return "?draft=" + Names.digest(drafts.getFirst());
+        return "?drafts=" + drafts.stream().map(Names::digest)
+                .collect(java.util.stream.Collectors.joining(","));
     }
 
     private Published commit(TenantKey tenant, String endpoint, long parent, String key, Object request)

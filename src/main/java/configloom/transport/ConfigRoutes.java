@@ -79,8 +79,8 @@ final class ConfigRoutes {
 
     private Response preview(Request request, TenantKey tenant) throws IOException {
         request.requireMethod("GET");
-        request.queryFields("draft");
-        return Response.json(200, loom.releases().preview(tenant, request.requiredQuery("draft")).json());
+        request.queryFields("draft", "drafts");
+        return Response.json(200, loom.releases().preview(tenant, drafts(request)).json());
     }
 
     private Response activate(Request request, TenantKey tenant) throws IOException {
@@ -88,10 +88,32 @@ final class ConfigRoutes {
         request.queryFields();
         long expected = request.expectedHead();
         var body = request.jsonBody();
-        Json.fields(body, "requestKey", "draft");
+        Json.fields(body, "requestKey", "draft", "drafts");
         var result = loom.releases().publish(tenant, expected, Json.string(body.get("requestKey")),
-                Json.string(body.get("draft")));
+                bodyDrafts(body));
         return commit(result);
+    }
+
+    /**
+     * Reads a draft set from a body that carries either one {@code draft} digest or a
+     * {@code drafts} array. Member order is irrelevant; the service canonicalizes it.
+     */
+    private static java.util.List<String> bodyDrafts(java.util.Map<String, Object> body) {
+        boolean single = body.containsKey("draft");
+        boolean many = body.containsKey("drafts");
+        if (single == many) throw new IllegalArgumentException("provide exactly one of draft or drafts");
+        if (single) return java.util.List.of(Json.string(body.get("draft")));
+        return Json.array(body.get("drafts")).stream().map(Json::string).toList();
+    }
+
+    private static java.util.List<String> drafts(Request request) {
+        String single = request.query("draft");
+        String many = request.query("drafts");
+        if ((single == null) == (many == null)) throw new IllegalArgumentException("provide exactly one of draft or drafts");
+        if (single != null) return java.util.List.of(single);
+        var members = new java.util.ArrayList<String>();
+        for (String item : many.split(",", -1)) members.add(item);
+        return members;
     }
 
     private Response revoke(Request request, TenantKey tenant) throws IOException {

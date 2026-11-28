@@ -28,6 +28,9 @@ public final class ConfigLoomTest {
                 new Case("layer-mask-drop-null-isolation", ConfigLoomTest::layers),
                 new Case("structured-source-graph", ConfigLoomTest::graph),
                 new Case("candidate-context-error-aggregation", ConfigLoomTest::candidate),
+                new Case("draft-set-complements-missing-references", ConfigLoomTest::batchComplement),
+                new Case("draft-set-conflict-and-identical-edit", ConfigLoomTest::batchConflict),
+                new Case("draft-set-replay-order-and-members", ConfigLoomTest::batchReplay),
                 new Case("conditional-publish-and-receipt", ConfigLoomTest::publishReplay),
                 new Case("concurrent-compare-and-swap", ConfigLoomTest::compete),
                 new Case("revoke-source-only-and-etag", ConfigLoomTest::revokeSource),
@@ -137,8 +140,81 @@ public final class ConfigLoomTest {
         }
     }
 
-    private static void publishReplay() throws Exception {
+    private static void batchComplement() throws Exception {
+        try (var dir = new Scratch(); var run = server(dir.root, Boundary.NONE);
+             var client = new ConfigClient(run.uri())) {
+            String head = client.draft(EAST, 0, List.of(template(Scope.tenant(), "a", "{{b}}")));
+            String middle = client.draft(EAST, 0, List.of(template(Scope.tenant(), "b", "{{c}}")));
+            String tail = client.draft(EAST, 0, List.of(edit(Scope.tenant(), "c", 5)));
+            reject("INVALID_CANDIDATE", () -> client.publish(EAST, 0, "head-only", head));
+            reject("INVALID_CANDIDATE", () -> client.publish(EAST, 0, "middle-only", middle));
+            check(Json.integer(client.preview(EAST, List.of(head, middle)).get("invalid")) > 0L,
+                    "incomplete draft set previewed as valid");
+            equal(0L, Json.integer(client.preview(EAST, List.of(head, middle, tail)).get("invalid")));
+            equal(0L, client.head(EAST));
+            var merged = client.publish(EAST, 0, "together", List.of(head, middle, tail));
+            equal(1L, merged.activation().revision());
+            equal(1, client.history(EAST, 1, 4).size());
+            equal(5L, Json.integer(value(document(client, API, null), "a")));
+            check(client.history(EAST, 1, 4).getFirst().draftId() != null, "activation lost its draft set");
+            var reader = new SubscriberKey(EAST, "bundle-reader");
+            client.register(reader, API);
+            var delivery = client.poll(reader, 0).orElseThrow();
+            equal(1L, delivery.offer().revision());
+            equal(5L, Json.integer(value(delivery.document(), "a")));
+        }
+    }
+
+    private static void batchConflict() throws Exception {
+        try (var dir = new Scratch(); var run = server(dir.root, Boundary.NONE);
+             var client = new ConfigClient(run.uri())) {
+            String one = client.draft(EAST, 0, List.of(edit(Scope.tenant(), "x", 1), edit(Scope.tenant(), "z", 8)));
+            String two = client.draft(EAST, 0, List.of(edit(Scope.tenant(), "x", 2)));
+            String same = client.draft(EAST, 0, List.of(edit(Scope.tenant(), "x", 1), edit(Scope.tenant(), "y", 9)));
+            try {
+                client.publish(EAST, 0, "clash", List.of(one, two));
+                throw new AssertionError("expected DRAFT_CONFLICT");
+            } catch (ConfigClient.Rejected rejected) {
+                equal("DRAFT_CONFLICT", rejected.code());
+                var conflict = Json.map(Json.array(Json.map(rejected.detail()).get("conflicts")).getFirst());
+                equal("x", conflict.get("key"));
+                equal(List.of("TENANT"), List.of(Json.map(conflict.get("scope")).get("kind")));
+                equal(2, Json.array(conflict.get("drafts")).size());
+            }
+            equal(0L, client.head(EAST));
+            reject("DRAFT_CONFLICT", () -> client.preview(EAST, List.of(one, two)));
+            var merged = client.publish(EAST, 0, "agree", List.of(one, same));
+            equal(1L, merged.activation().revision());
+            equal(1L, Json.integer(value(document(client, API, null), "x")));
+            equal(9L, Json.integer(value(document(client, API, null), "y")));
+            equal(8L, Json.integer(value(document(client, API, null), "z")));
+            equal(1, client.history(EAST, 1, 4).size());
+        }
+    }
+
+    private static void batchReplay() throws Exception {
         try (var dir = new Scratch()) {
+            String left;
+            String right;
+            try (var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri())) {
+                left = client.draft(EAST, 0, List.of(edit(Scope.tenant(), "a", 1)));
+                right = client.draft(EAST, 0, List.of(edit(Scope.tenant(), "b", 2)));
+                var first = client.publish(EAST, 0, "set", List.of(left, right));
+                equal(false, first.replayed());
+                equal(first.activation(), client.publish(EAST, 0, "set", List.of(right, left)).activation());
+                equal(true, client.publish(EAST, 0, "set", List.of(right, left)).replayed());
+                reject("REQUEST_CONFLICT",
+                        () -> client.publish(EAST, 0, "set", List.of(left)));
+            }
+            try (var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri())) {
+                equal(true, client.publish(EAST, 0, "set", List.of(right, left)).replayed());
+                reject("REQUEST_CONFLICT",
+                        () -> client.publish(EAST, 0, "set", List.of(left)));
+            }
+        }
+    }
+
+    private static void publishReplay() throws Exception {        try (var dir = new Scratch()) {
             String id;
             try (var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri())) {
                 id = client.draft(EAST, 0, List.of(edit(Scope.tenant(), "x", 1)));

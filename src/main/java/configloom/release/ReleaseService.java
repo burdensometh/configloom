@@ -19,6 +19,7 @@ import configloom.template.TemplateProblem;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -87,32 +88,33 @@ public final class ReleaseService {
         }
     }
 
-    public ReleaseValidator.Summary preview(TenantKey tenant, String draftId) throws IOException {
+    public ReleaseValidator.Summary preview(TenantKey tenant, List<String> draftIds) throws IOException {
         LayerSet candidate;
         long base;
         lock.lock();
         try {
             healthy();
-            DraftPatch draft = drafts.require(tenant, draftId);
-            base = draft.base();
-            candidate = history(tenant).require(base).material().edit(draft);
+            DraftPatch batch = batch(tenant, draftIds);
+            base = batch.base();
+            candidate = history(tenant).require(base).material().edit(batch);
         } finally {
             lock.unlock();
         }
         return validator.check(candidate, base);
     }
 
-    public Result publish(TenantKey tenant, long expectedHead, String key, String draft) throws IOException {
-        return commit(tenant, expectedHead, key, Activation.Kind.PUBLISH, Names.digest(draft), null);
+    public Result publish(TenantKey tenant, long expectedHead, String key, List<String> draftIds) throws IOException {
+        List<String> members = DraftBatch.members(draftIds);
+        return commit(tenant, expectedHead, key, Activation.Kind.PUBLISH, DraftBatch.digest(members), members, null);
     }
 
     public Result revoke(TenantKey tenant, long expectedHead, String key, long target) throws IOException {
         if (target < 0) throw new IllegalArgumentException("negative revoke target");
-        return commit(tenant, expectedHead, key, Activation.Kind.REVOKE, null, target);
+        return commit(tenant, expectedHead, key, Activation.Kind.REVOKE, null, List.of(), target);
     }
 
     private Result commit(TenantKey tenant, long expectedHead, String key, Activation.Kind kind, String draftId,
-                          Long target) throws IOException {
+                          List<String> members, Long target) throws IOException {
         if (expectedHead < 0) throw new IllegalArgumentException("negative expected head");
         Names.id(key, "request key");
         String fingerprint = CommandReceipt.fingerprint(tenant.value(), kind, expectedHead, draftId, target);
@@ -134,7 +136,7 @@ public final class ReleaseService {
                             Json.object("expected", expectedHead, "actual", previous.number()));
                 }
                 if (expectedHead == Long.MAX_VALUE) throw new Problem(507, "REVISION_LIMIT", "revision space exhausted");
-                LayerSet material = candidate(tenant, history, previous, kind, draftId, target);
+                LayerSet material = candidate(tenant, history, previous, kind, members, target);
                 result = persist(history, material, expectedHead, key, kind, draftId, target, fingerprint);
             }
         } finally {
@@ -147,14 +149,36 @@ public final class ReleaseService {
         return result;
     }
 
+    /**
+     * Evaluates the whole draft set as one candidate. Members are merged before the
+     * overlay, so drafts that individually miss a reference can complement each other.
+     */
     private LayerSet candidate(TenantKey tenant, TenantHistory history, Revision previous,
-                               Activation.Kind kind, String draftId, Long target) {
+                               Activation.Kind kind, List<String> members, Long target) {
         if (kind == Activation.Kind.REVOKE) return history.require(target).material();
-        DraftPatch draft = drafts.require(tenant, draftId);
-        if (draft.base() != previous.number()) {
-            throw Problem.conflict("DRAFT_BASE_CHANGED", "draft was created against a different head");
+        if (members.isEmpty()) throw new IllegalArgumentException("publish requires at least one draft");
+        var patches = new ArrayList<DraftPatch>(members.size());
+        for (String member : members) patches.add(drafts.require(tenant, member));
+        for (DraftPatch patch : patches) {
+            if (patch.base() != previous.number()) {
+                throw Problem.conflict("DRAFT_BASE_CHANGED", "draft was created against a different head");
+            }
         }
-        return previous.material().edit(draft);
+        DraftPatch merged = DraftBatch.merge(tenant, previous.number(), patches, DraftBatch.digest(members));
+        return previous.material().edit(merged);
+    }
+
+    private DraftPatch batch(TenantKey tenant, List<String> draftIds) {
+        List<String> members = DraftBatch.members(draftIds);
+        var patches = new ArrayList<DraftPatch>(members.size());
+        for (String member : members) patches.add(drafts.require(tenant, member));
+        long base = patches.getFirst().base();
+        for (DraftPatch patch : patches) {
+            if (patch.base() != base) {
+                throw Problem.conflict("DRAFT_BASE_CHANGED", "drafts were created against different heads");
+            }
+        }
+        return DraftBatch.merge(tenant, base, patches, DraftBatch.digest(members));
     }
 
     private Result persist(TenantHistory history, LayerSet material, long parent, String key, Activation.Kind kind,

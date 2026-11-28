@@ -44,8 +44,8 @@ public final class ClientMain {
                       head TENANT
                       history TENANT FROM LIMIT
                       draft TENANT BASE EDIT_ARRAY_JSON_FILE
-                      preview TENANT DRAFT
-                      activate TENANT EXPECTED_HEAD REQUEST_KEY DRAFT
+                      preview TENANT DRAFT...
+                      activate TENANT EXPECTED_HEAD REQUEST_KEY DRAFT...
                       revoke TENANT EXPECTED_HEAD REQUEST_KEY TARGET
                       get TENANT ENV APP [REVISION]
                       explain TENANT ENV APP KEY [REVISION]
@@ -88,13 +88,15 @@ public final class ClientMain {
                 }
             }
             case "preview" -> {
-                arity(args, 2, 2);
-                yield client.preview(tenant(args), args[1]);
+                arity(args, 2, Integer.MAX_VALUE);
+                yield client.preview(tenant(args), Arrays.asList(Arrays.copyOfRange(args, 1, args.length)));
             }
             case "activate", "revoke" -> {
-                arity(args, 4, 4);
+                if (op.equals("activate")) arity(args, 4, Integer.MAX_VALUE);
+                else arity(args, 4, 4);
                 var result = op.equals("activate")
-                        ? client.publish(tenant(args), number(args[1]), args[2], args[3])
+                        ? client.publish(tenant(args), number(args[1]), args[2],
+                                Arrays.asList(Arrays.copyOfRange(args, 3, args.length)))
                         : client.revoke(tenant(args), number(args[1]), args[2], number(args[3]));
                 yield Json.object("activation", result.activation().json(), "replayed", result.replayed());
             }
