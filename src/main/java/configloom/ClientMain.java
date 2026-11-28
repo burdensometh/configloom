@@ -45,6 +45,7 @@ public final class ClientMain {
                       history TENANT FROM LIMIT
                       draft TENANT BASE EDIT_ARRAY_JSON_FILE
                       preview TENANT DRAFT
+                      revoke-preview TENANT TARGET
                       activate TENANT EXPECTED_HEAD REQUEST_KEY DRAFT
                       revoke TENANT EXPECTED_HEAD REQUEST_KEY TARGET
                       get TENANT ENV APP [REVISION]
@@ -90,6 +91,10 @@ public final class ClientMain {
             case "preview" -> {
                 arity(args, 2, 2);
                 yield client.preview(tenant(args), args[1]);
+            }
+            case "revoke-preview" -> {
+                arity(args, 2, 2);
+                yield client.revokePreview(tenant(args), number(args[1]));
             }
             case "activate", "revoke" -> {
                 arity(args, 4, 4);

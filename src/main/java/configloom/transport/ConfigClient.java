@@ -6,6 +6,7 @@ import configloom.catalog.TenantKey;
 import configloom.Json;
 import configloom.observe.Offer;
 import configloom.observe.ObservedCursor;
+import configloom.observe.RevokeImpact;
 import configloom.observe.SubscriberKey;
 import configloom.observe.SubscriptionState;
 import configloom.release.Activation;
@@ -115,6 +116,24 @@ public final class ConfigClient implements AutoCloseable {
 
     public Map<String, Object> preview(TenantKey tenant, String id) throws IOException, InterruptedException {
         return get(route(tenant) + "/preview?draft=" + Names.digest(id)).body();
+    }
+
+    /** Pin the current head and target, then report how each registered subscription is affected. */
+    public Map<String, Object> revokePreview(TenantKey tenant, long target) throws IOException, InterruptedException {
+        if (target < 0) throw new IllegalArgumentException("negative revoke target");
+        return decoded(() -> {
+            Reply reply = get(route(tenant) + "/revoke-preview?target=" + target);
+            var impact = RevokeImpact.parse(reply.body());
+            if (!impact.tenant().equals(tenant) || impact.target() != target) {
+                throw new IllegalArgumentException("revoke preview changed pin or target");
+            }
+            String etag = reply.headers().firstValue("ETag").orElseThrow(() ->
+                    new IllegalArgumentException("revoke preview lacks ETag"));
+            if (!etag.equals(Response.revisionTag(impact.parent()))) {
+                throw new IllegalArgumentException("revoke preview pin differs from ETag");
+            }
+            return reply.body();
+        });
     }
 
     public Published publish(TenantKey tenant, long previous, String request, String draft)

@@ -31,6 +31,7 @@ public final class ConfigLoomTest {
                 new Case("conditional-publish-and-receipt", ConfigLoomTest::publishReplay),
                 new Case("concurrent-compare-and-swap", ConfigLoomTest::compete),
                 new Case("revoke-source-only-and-etag", ConfigLoomTest::revokeSource),
+                new Case("revoke-preview-classifies-without-side-effects", ConfigLoomTest::revokePreview),
                 new Case("pending-offer-survives-restart", ConfigLoomTest::pending),
                 new Case("ack-replay-and-late-token", ConfigLoomTest::ackReplay),
                 new Case("unrelated-tenant-does-not-wake", ConfigLoomTest::waitTenant),
@@ -200,8 +201,118 @@ public final class ConfigLoomTest {
         }
     }
 
-    private static void pending() throws Exception {
-        try (var dir = new Scratch()) {
+    private static void revokePreview() throws Exception {
+        try (var dir = new Scratch(); var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri())) {
+            // rev1 tenant x=10; rev2 changes only WORKER so the API document is unchanged; rev3 adds z.
+            publish(client, EAST, 0, "r1", edit(Scope.tenant(), "x", 10));
+            publish(client, EAST, 1, "r2", edit(Scope.application(WORKER), "x", 20));
+            var unchangedOne = new SubscriberKey(EAST, "unchanged");
+            client.register(unchangedOne, API);
+            client.ack(unchangedOne, client.poll(unchangedOne, 0).orElseThrow().offer());
+            equal(2L, client.state(unchangedOne).cursor().applied().revision());
+            publish(client, EAST, 2, "r3", edit(Scope.tenant(), "z", true));
+            var appliedNow = new SubscriberKey(EAST, "applied-now");
+            var pendingNow = new SubscriberKey(EAST, "pending-now");
+            client.register(appliedNow, API);
+            client.ack(appliedNow, client.poll(appliedNow, 0).orElseThrow().offer());
+            client.register(pendingNow, API);
+            check(client.poll(pendingNow, 0).isPresent(), "expected a pending offer");
+            equal(null, client.state(pendingNow).cursor());
+
+            long parent = client.head(EAST);
+            long writes = metric(client, "cursor_writes");
+            long offers = metric(client, "offers");
+            var before = client.state(appliedNow);
+            var preview = client.revokePreview(EAST, 1);
+            equal(parent, Json.integer(preview.get("parent")));
+            equal(1L, Json.integer(preview.get("target")));
+            equal(parent + 1, Json.integer(preview.get("revision")));
+            var byId = new java.util.HashMap<String, Map<String, Object>>();
+            for (Object raw : Json.array(preview.get("subscriptions"))) {
+                var row = Json.map(raw);
+                byId.put(Json.string(row.get("id")), row);
+            }
+            equal("UNCHANGED", byId.get("unchanged").get("outcome"));
+            equal("APPLIED", byId.get("unchanged").get("baseline"));
+            equal("IMMEDIATE", byId.get("applied-now").get("outcome"));
+            equal("APPLIED", byId.get("applied-now").get("baseline"));
+            equal("AFTER_CONFIRMATION", byId.get("pending-now").get("outcome"));
+            equal("PENDING", byId.get("pending-now").get("baseline"));
+            equal(3L, Json.integer(byId.get("pending-now").get("baselineRevision")));
+            equal(false, byId.get("unchanged").get("changed"));
+            equal(true, byId.get("pending-now").get("requiresConfirmation"));
+            var counts = Json.map(preview.get("counts"));
+            equal(1L, Json.integer(counts.get("immediate")));
+            equal(1L, Json.integer(counts.get("afterConfirmation")));
+            equal(1L, Json.integer(counts.get("unchanged")));
+            equal(2L, Json.integer(counts.get("changed")));
+
+            // Pin invariants: no revision, no offer, no cursor movement, pending preserved.
+            equal(parent, client.head(EAST));
+            equal(writes, metric(client, "cursor_writes"));
+            equal(offers, metric(client, "offers"));
+            equal(before.cursor().applied(), client.state(appliedNow).cursor().applied());
+            check(client.state(pendingNow).pending() != null, "preview consumed the pending offer");
+
+            // Same value from a different winning source still counts as a change.
+            publish(client, WEST, 0, "w1", edit(Scope.environment("prod"), "y", 5));
+            publish(client, WEST, 1, "w2", edit(Scope.application(WEST_API), "y", 5));
+            var westSub = new SubscriberKey(WEST, "w");
+            client.register(westSub, WEST_API);
+            client.ack(westSub, client.poll(westSub, 0).orElseThrow().offer());
+            equal("APPLICATION", winner(document(client, WEST_API, null), "y"));
+            var sourcePreview = client.revokePreview(WEST, 1);
+            var sourceRow = row(sourcePreview, "w");
+            equal("IMMEDIATE", sourceRow.get("outcome"));
+            check(!Json.string(sourceRow.get("candidateDigest"))
+                    .equals(Json.string(sourceRow.get("baselineDigest"))), "source-only change must differ");
+
+            // A revoke driven by the preview pins the predecessor: an intervening publish is rejected.
+            publish(client, EAST, 3, "r4", edit(Scope.tenant(), "w", 1));
+            reject("HEAD_CHANGED", () -> client.revoke(EAST, Json.integer(preview.get("parent")), "stale", 1));
+            long current = client.head(EAST);
+            var refreshed = client.revokePreview(EAST, 1);
+            equal(current, Json.integer(refreshed.get("parent")));
+            var receipt = client.revoke(EAST, Json.integer(refreshed.get("parent")), "rev", 1).activation();
+            equal(current + 1, receipt.revision());
+            equal(1L, receipt.targetRevision());
+
+            // A newly registered subscription with no document at all would immediately receive the material.
+            var fresh = new SubscriberKey(EAST, "fresh");
+            client.register(fresh, WORKER);
+            var withFresh = client.revokePreview(EAST, 1);
+            var freshRow = row(withFresh, "fresh");
+            equal("NONE", freshRow.get("baseline"));
+            equal(null, freshRow.get("baselineRevision"));
+            equal("IMMEDIATE", freshRow.get("outcome"));
+            check(client.poll(fresh, 0).orElseThrow().offer().revision() == client.head(EAST),
+                    "preview must not pre-issue a revoke offer");
+
+            // Without competition the delivered document follows the preview classification.
+            var settled = client.poll(appliedNow, 0).orElseThrow();
+            equal(receipt.revision(), settled.offer().revision());
+            check(!settled.document().fields().containsKey("z"), "revoke to rev1 should drop z");
+            equal(10L, Json.integer(value(settled.document(), "x")));
+            // "unchanged" holds a digest equal to the revoke material, so it receives no offer.
+            check(client.poll(unchangedOne, 0).isEmpty(), "unchanged subscriber should not be offered");
+            // The pending subscriber must first confirm its held offer, then receive the revoke document.
+            var stillPending = client.poll(pendingNow, 0).orElseThrow();
+            equal(3L, stillPending.offer().revision());
+            client.ack(pendingNow, stillPending.offer());
+            var afterConfirmation = client.poll(pendingNow, 0).orElseThrow();
+            equal(receipt.revision(), afterConfirmation.offer().revision());
+        }
+    }
+
+    private static Map<String, Object> row(Map<String, Object> preview, String id) {
+        for (Object raw : Json.array(preview.get("subscriptions"))) {
+            var row = Json.map(raw);
+            if (id.equals(Json.string(row.get("id")))) return row;
+        }
+        throw new AssertionError("missing impact row " + id);
+    }
+
+    private static void pending() throws Exception {        try (var dir = new Scratch()) {
             var key = new SubscriberKey(EAST, "reader");
             ConfigClient.Delivery pending;
             var app = new AppliedFile(dir.root.resolve("applied.json"), key, API);

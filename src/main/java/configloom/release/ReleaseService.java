@@ -106,6 +106,37 @@ public final class ReleaseService {
         return commit(tenant, expectedHead, key, Activation.Kind.PUBLISH, Names.digest(draft), null);
     }
 
+    /** Pin the current head and the revoke target without installing a revision. */
+    public record RevokeCandidate(long parent, long target, long revision, LayerSet material) {}
+
+    public RevokeCandidate revokeCandidate(TenantKey tenant, long target) throws IOException {
+        if (target < 0) throw new IllegalArgumentException("negative revoke target");
+        lock.lock();
+        try {
+            healthy();
+            TenantHistory history = history(tenant);
+            Revision head = history.head();
+            Revision selected = history.require(target);
+            return new RevokeCandidate(head.number(), target, head.number() + 1, selected.material());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Reuse the activation-time candidate check without persisting anything. */
+    public ReleaseValidator.Summary validate(LayerSet material, long revision) throws IOException {
+        return validator.check(material, revision);
+    }
+
+    /** Resolve a context against the pinned revoke candidate's material and prospective revision. */
+    public EffectiveDocument effective(RevokeCandidate candidate, ContextKey context) throws IOException {
+        catalog.require(context);
+        if (!candidate.material().tenant().equals(context.tenant())) {
+            throw new IllegalArgumentException("revoke candidate belongs to another tenant");
+        }
+        return resolver.resolve(candidate.material(), context, candidate.revision());
+    }
+
     public Result revoke(TenantKey tenant, long expectedHead, String key, long target) throws IOException {
         if (target < 0) throw new IllegalArgumentException("negative revoke target");
         return commit(tenant, expectedHead, key, Activation.Kind.REVOKE, null, target);

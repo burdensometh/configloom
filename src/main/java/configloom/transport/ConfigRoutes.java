@@ -43,6 +43,7 @@ final class ConfigRoutes {
             case "history" -> history(request, tenant);
             case "draft" -> draft(request, tenant);
             case "preview" -> preview(request, tenant);
+            case "revoke-preview" -> revokePreview(request, tenant);
             case "activate" -> activate(request, tenant);
             case "revoke" -> revoke(request, tenant);
             case "effective" -> effective(request, tenant);
@@ -81,6 +82,40 @@ final class ConfigRoutes {
         request.requireMethod("GET");
         request.queryFields("draft");
         return Response.json(200, loom.releases().preview(tenant, request.requiredQuery("draft")).json());
+    }
+
+    /**
+     * Pin the current head and the revoke target, then classify registered subscriptions.
+     * The preconditions are explicit: If-Match must name the current head and the target must
+     * exist. The head the response pins is returned so a later revoke can reuse it.
+     */
+    private Response revokePreview(Request request, TenantKey tenant) throws IOException {
+        request.requireMethod("GET");
+        request.queryFields("target");
+        long target = Request.unsigned(request.requiredQuery("target"), "target");
+        var candidate = loom.releases().revokeCandidate(tenant, target);
+        String pinned = request.header("If-Match");
+        if (pinned != null) {
+            if (!pinned.strip().equals(Response.revisionTag(candidate.parent()))) {
+                throw new Problem(409, "HEAD_CHANGED", "preview head is stale",
+                        Json.object("expected", candidate.parent()));
+            }
+        }
+        var summary = loom.releases().validate(candidate.material(), candidate.revision());
+        if (!summary.valid()) {
+            throw new Problem(422, "INVALID_CANDIDATE", "revoke material cannot resolve all contexts", summary.json());
+        }
+        var impact = loom.observations().revokeImpact(candidate);
+        var body = new java.util.TreeMap<String, Object>();
+        body.put("tenant", impact.tenant().value());
+        body.put("parent", impact.parent());
+        body.put("target", impact.target());
+        body.put("revision", impact.revision());
+        body.put("counts", impact.counts().json());
+        body.put("subscriptions", impact.json().get("subscriptions"));
+        body.put("candidate", summary.json());
+        return Response.json(200, body)
+                .with("ETag", Response.revisionTag(candidate.parent()));
     }
 
     private Response activate(Request request, TenantKey tenant) throws IOException {

@@ -3,6 +3,7 @@ package configloom.observe;
 import configloom.catalog.ContextCatalog;
 import configloom.catalog.ContextKey;
 import configloom.catalog.Names;
+import configloom.catalog.TenantKey;
 import configloom.Boundary;
 import configloom.Json;
 import configloom.Metrics;
@@ -13,6 +14,7 @@ import configloom.store.ObservationStore;
 
 import java.io.IOException;
 import java.time.Clock;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -181,6 +183,59 @@ public final class ObservationService {
             throw new IOException("subscription digest disagrees with stored revision " + offer.revision());
         }
         return result;
+    }
+
+    /**
+     * Classify every registered subscription of the tenant against the pinned revoke candidate.
+     *
+     * <p>Reads only: it neither issues an offer, nor writes a cursor, nor changes the applied
+     * cursor or the release head. The baseline for each subscription is the pending offer when
+     * present, otherwise the applied cursor. A subscription with neither has no document yet and
+     * would immediately receive the revoke material.
+     */
+    public RevokeImpact revokeImpact(ReleaseService.RevokeCandidate candidate) throws IOException {
+        TenantKey tenant = candidate.material().tenant();
+        List<Map.Entry<SubscriberKey, Cell>> ordered;
+        registry.lock();
+        try {
+            ordered = subscriptions.entrySet().stream()
+                    .filter(entry -> entry.getKey().tenant().equals(tenant))
+                    .sorted(Map.Entry.comparingByKey())
+                    .toList();
+        } finally {
+            registry.unlock();
+        }
+        var impacts = new java.util.ArrayList<RevokeImpact.Impact>(ordered.size());
+        for (var entry : ordered) {
+            Cell cell = entry.getValue();
+            cell.lock.lock();
+            try {
+                cell.healthy();
+                SubscriptionState state = cell.state;
+                EffectiveDocument candidateDocument = releases.effective(candidate, state.context());
+                Offer baseline = state.pending() != null ? state.pending()
+                        : state.cursor() == null ? null : state.cursor().applied();
+                impacts.add(impact(state, baseline, candidateDocument.digest()));
+            } finally {
+                cell.lock.unlock();
+            }
+        }
+        return new RevokeImpact(tenant, candidate.parent(), candidate.target(), candidate.revision(), impacts);
+    }
+
+    private static RevokeImpact.Impact impact(SubscriptionState state, Offer baseline, String candidateDigest) {
+        if (baseline == null) {
+            return new RevokeImpact.Impact(state.subscriber().id(), state.context(),
+                    RevokeImpact.Baseline.NONE, null, null, candidateDigest, RevokeImpact.Outcome.IMMEDIATE);
+        }
+        var basis = state.pending() != null ? RevokeImpact.Baseline.PENDING : RevokeImpact.Baseline.APPLIED;
+        RevokeImpact.Outcome outcome = candidateDigest.equals(baseline.digest())
+                ? RevokeImpact.Outcome.UNCHANGED
+                : basis == RevokeImpact.Baseline.PENDING
+                    ? RevokeImpact.Outcome.AFTER_CONFIRMATION
+                    : RevokeImpact.Outcome.IMMEDIATE;
+        return new RevokeImpact.Impact(state.subscriber().id(), state.context(), basis,
+                baseline.revision(), baseline.digest(), candidateDigest, outcome);
     }
 
     public Acknowledged ack(SubscriberKey key, String token, String digest) throws IOException {
