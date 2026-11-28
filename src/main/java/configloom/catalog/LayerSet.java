@@ -33,12 +33,20 @@ public final class LayerSet {
         return new LayerSet(tenant, Map.of());
     }
 
+    public static LayerSet of(TenantKey tenant, Map<Scope, Map<String, Definition>> layers) {
+        return new LayerSet(tenant, layers);
+    }
+
     public TenantKey tenant() {
         return tenant;
     }
 
     public String digest() {
         return digest;
+    }
+
+    public Map<Scope, Map<String, Definition>> layers() {
+        return scopes;
     }
 
     public Map<String, Definition> layer(Scope scope) {

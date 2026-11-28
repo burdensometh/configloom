@@ -14,10 +14,10 @@ import configloom.Problem;
 import configloom.resolve.DocumentResolver;
 import configloom.resolve.EffectiveDocument;
 import configloom.store.RevisionJournal;
+import configloom.store.RevisionLog;
 import configloom.template.TemplateProblem;
 
 import java.io.IOException;
-import java.nio.file.Path;
 import java.time.Clock;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +32,11 @@ public final class ReleaseService {
         }
     }
 
+    @FunctionalInterface
+    public interface JournalFactory {
+        RevisionLog open(RevisionJournal.Visitor visitor) throws IOException;
+    }
+
     private final ContextCatalog catalog;
     private final DraftNormalizer normalizer;
     private final DocumentResolver resolver;
@@ -39,14 +44,14 @@ public final class ReleaseService {
     private final Map<TenantKey, TenantHistory> tenants = new TreeMap<>();
     private final DraftShelf drafts = new DraftShelf();
     private final ReentrantLock lock = new ReentrantLock();
-    private final RevisionJournal journal;
+    private final RevisionLog journal;
     private final Boundary boundary;
     private final Metrics metrics;
     private final Clock clock;
     private volatile IOException fenced;
     private volatile Consumer<Activation> notify = activation -> {};
 
-    public ReleaseService(ContextCatalog catalog, Path path, Boundary boundary, Metrics metrics,
+    public ReleaseService(ContextCatalog catalog, JournalFactory journals, Boundary boundary, Metrics metrics,
                           Clock clock, int documentBytes) throws IOException {
         this.catalog = catalog;
         this.boundary = boundary;
@@ -56,7 +61,7 @@ public final class ReleaseService {
         resolver = new DocumentResolver(metrics, boundary, documentBytes);
         validator = new ReleaseValidator(resolver, catalog, metrics);
         for (var tenant : catalog.tenants()) tenants.put(tenant, new TenantHistory(tenant));
-        journal = new RevisionJournal(path, boundary, metrics, this::restore);
+        journal = journals.open(this::restore);
         for (var history : tenants.values()) {
             if (!validator.check(history.head().material(), history.head().number()).valid()) {
                 throw new IOException("current release cannot resolve configured contexts for " + history.head().tenant().value());
@@ -168,12 +173,8 @@ public final class ReleaseService {
                 Math.max(0, clock.millis()));
         var receipt = new CommandReceipt(key, fingerprint, activation);
         var revision = new Revision(material, receipt);
-        byte[] bytes = Json.bytes(revision.json());
-        if (bytes.length > RevisionJournal.MAX_RECORD) {
-            throw new Problem(413, "REVISION_LIMIT", "full stored revision exceeds journal frame limit");
-        }
         try {
-            journal.append(bytes);
+            journal.append(revision);
             history.install(revision);
         } catch (IOException failure) {
             fenced = failure;

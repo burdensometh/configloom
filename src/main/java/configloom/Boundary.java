@@ -14,7 +14,9 @@ public interface Boundary {
         REGISTER_AFTER_REPLACE,
         ACK_BEFORE_REPLACE,
         ACK_AFTER_REPLACE,
-        POLL_BEFORE_WAIT
+        POLL_BEFORE_WAIT,
+        UPGRADE_BEFORE_COMMIT,
+        UPGRADE_AFTER_COMMIT
     }
 
     Boundary NONE = point -> {};

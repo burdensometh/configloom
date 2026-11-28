@@ -10,15 +10,19 @@ import configloom.observe.Offer;
 import configloom.observe.SubscriptionState;
 import configloom.resolve.DocumentResolver;
 import configloom.resolve.EffectiveDocument;
+import configloom.store.LayerLog;
 import configloom.store.ObservationStore;
 import configloom.store.RevisionJournal;
+import configloom.store.RevisionJournalV2;
 import configloom.store.StorageReadLease;
+import configloom.store.StoreLayout;
 import configloom.template.TemplateProblem;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -32,14 +36,21 @@ public final class StorageAudit {
         }
     }
 
-    public record Report(RevisionJournal.Scan journal, List<TenantReport> tenants, long ignoredTemps) {
+    public record Report(StoreLayout format, RevisionJournal.Scan journal, RevisionJournal.Scan layers,
+                         long unreferencedLayers, List<TenantReport> tenants, long ignoredTemps) {
         public Map<String, Object> json() {
-            return Json.object("version", 1, "completeRecords", journal.frames(),
-                    "completeBytes", journal.completeBytes(), "fileBytes", journal.fileBytes(),
-                    "incompleteBytes", journal.incompleteBytes(), "ignoredCursorTempFiles", ignoredTemps,
+            return Json.object("version", format == StoreLayout.V2 ? 2 : 1,
+                    "completeRecords", journal.frames(), "completeBytes", journal.completeBytes(),
+                    "fileBytes", journal.fileBytes(), "incompleteBytes", journal.incompleteBytes(),
+                    "layerRecords", layers.frames(), "layerBytes", layers.completeBytes(),
+                    "layerFileBytes", layers.fileBytes(), "layerIncompleteBytes", layers.incompleteBytes(),
+                    "unreferencedLayers", unreferencedLayers,
+                    "ignoredCursorTempFiles", ignoredTemps,
                     "tenants", tenants.stream().map(TenantReport::json).toList());
         }
     }
+
+    private record Loaded(RevisionJournal.Scan journal, RevisionJournal.Scan layers, long unreferenced) {}
 
     private record DocumentKey(ContextKey context, long revision) {}
 
@@ -75,7 +86,8 @@ public final class StorageAudit {
     private Report verify() throws IOException {
         Path data = settings.data();
         Path cursorDirectory = data.resolve("subscriptions");
-        var journal = load();
+        StoreLayout layout = layout(data);
+        var loaded = load(layout);
         for (var tenant : histories.values()) {
             Revision head = tenant.head();
             for (ContextKey context : settings.catalog().contexts(head.tenant())) {
@@ -95,26 +107,47 @@ public final class StorageAudit {
         try (var fileTree = Files.walk(cursorDirectory, 2)) {
             long temporary = fileTree.filter(Files::isRegularFile)
                     .filter(path -> path.getFileName().toString().endsWith(".tmp")).count();
-            return new Report(journal, report, temporary);
+            return new Report(layout, loaded.journal(), loaded.layers(), loaded.unreferenced(), report, temporary);
         }
+    }
+
+    private static StoreLayout layout(Path data) throws IOException {
+        StoreLayout detected = StoreLayout.detect(data);
+        if (detected == null) throw new IOException("ConfigLoom storage is not initialized");
+        return detected;
     }
 
     public static EffectiveDocument document(Settings settings, ContextKey context, long revision) throws IOException {
         settings.catalog().require(context);
         try (var lease = StorageReadLease.open(settings.data())) {
             var audit = new StorageAudit(settings);
-            audit.load();
+            audit.load(layout(settings.data()));
             return audit.resolve(audit.history(context.tenant()).require(revision), context);
         }
     }
 
-    private RevisionJournal.Scan load() throws IOException {
-        return RevisionJournal.inspect(settings.data().resolve("revisions.v1.log"), revision -> {
-            history(revision.tenant()).install(revision);
-            Counts counts = totals.get(revision.tenant());
-            if (revision.receipt().activation().kind() == Activation.Kind.PUBLISH) counts.publications++;
-            else counts.revocations++;
-        });
+    private Loaded load(StoreLayout layout) throws IOException {
+        Path data = settings.data();
+        if (layout == StoreLayout.V2) {
+            var layers = LayerLog.inspect(data.resolve("layers.v2.log"));
+            var referenced = new HashSet<String>();
+            var scan = RevisionJournalV2.inspect(data.resolve("revisions.v2.log"), layers.layers(), revision -> {
+                install(revision);
+                revision.material().layers().forEach((scope, definitions) ->
+                        referenced.add(LayerLog.digest(revision.tenant(), scope, definitions)));
+            });
+            long unreferenced = layers.layers().keySet().stream().filter(digest -> !referenced.contains(digest)).count();
+            return new Loaded(scan, layers.scan(), unreferenced);
+        }
+        var scan = RevisionJournal.inspect(data.resolve("revisions.v1.log"), this::install);
+        return new Loaded(scan, new RevisionJournal.Scan(0, 0, 0), 0);
+    }
+
+    private void install(Revision revision) throws IOException {
+        history(revision.tenant()).install(revision);
+        Counts counts = totals.get(revision.tenant());
+        if (revision.receipt().activation().kind() == Activation.Kind.PUBLISH) counts.publications++;
+        else counts.revocations++;
     }
 
     private TenantHistory history(TenantKey tenant) throws IOException {

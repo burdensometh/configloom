@@ -4,6 +4,7 @@ import configloom.catalog.ContextCatalog;
 import configloom.catalog.ContextKey;
 import configloom.catalog.Scope;
 import configloom.catalog.TenantKey;
+import configloom.store.StoreLayout;
 import configloom.transport.ConfigClient;
 import configloom.transport.ConfigHttpServer;
 
@@ -54,12 +55,20 @@ final class Support {
     }
 
     static Settings settings(Path data, List<ContextKey> contexts) throws IOException {
+        return settings(data, contexts, StoreLayout.V2);
+    }
+
+    static Settings settings(Path data, List<ContextKey> contexts, StoreLayout format) throws IOException {
         return new Settings(InetAddress.getByName("127.0.0.1"), 0, data, new ContextCatalog(contexts),
-                1024 * 1024, 2 * 1024 * 1024, 128, 64, 5000);
+                1024 * 1024, 2 * 1024 * 1024, 128, 64, 5000, format);
     }
 
     static ConfigHttpServer server(Path data, Boundary boundary) throws IOException {
         return ConfigHttpServer.start(settings(data), TIME, boundary);
+    }
+
+    static ConfigHttpServer server(Path data, Boundary boundary, StoreLayout format) throws IOException {
+        return ConfigHttpServer.start(settings(data, CONTEXTS, format), TIME, boundary);
     }
 
     static Map<String, Object> edit(Scope scope, String key, Object value) {

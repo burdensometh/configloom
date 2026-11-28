@@ -3,6 +3,7 @@ package configloom.store;
 import configloom.Boundary;
 import configloom.Json;
 import configloom.Metrics;
+import configloom.Problem;
 import configloom.release.Revision;
 
 import java.io.IOException;
@@ -12,7 +13,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 
-public final class RevisionJournal {
+public final class RevisionJournal implements RevisionLog {
     public interface Visitor {
         void observed(Revision revision) throws IOException;
     }
@@ -85,7 +86,16 @@ public final class RevisionJournal {
         return new Scan(records, position, size);
     }
 
-    public void append(byte[] record) throws IOException {
+    @Override
+    public void append(Revision revision) throws IOException {
+        byte[] record = Json.bytes(revision.json());
+        if (record.length > MAX_RECORD) {
+            throw new Problem(413, "REVISION_LIMIT", "full stored revision exceeds journal frame limit");
+        }
+        append(record);
+    }
+
+    private void append(byte[] record) throws IOException {
         if (record.length == 0 || record.length > MAX_RECORD) {
             throw new IllegalArgumentException("revision exceeds maximum disk format frame");
         }

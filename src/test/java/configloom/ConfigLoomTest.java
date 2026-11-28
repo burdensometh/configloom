@@ -9,6 +9,7 @@ import configloom.transport.LoopbackRelay;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -43,8 +44,11 @@ public final class ConfigLoomTest {
                 new Case("registration-move-before-reply", ConfigLoomTest::registrationFailure),
                 new Case("one-data-root-owner", ConfigLoomTest::lock),
                 new Case("relay-replacement-keeps-offer", ConfigLoomTest::relay),
+                new Case("unchanged-layers-do-not-regrow", ConfigLoomTest::layerReuse),
+                new Case("upgrade-interrupted-resumes", ConfigLoomTest::upgradeCut),
                 new Case("real-process-exit-at-revision-force", ProcessFault::verify),
-                new Case("golden-v1-roundtrip-and-tail", Fixtures::check))) {
+                new Case("real-process-exit-during-upgrade", ProcessFault::cutUpgrade),
+                new Case("golden-v1-roundtrip-and-tail", Fixtures::verify))) {
             if (filters.isEmpty() || filters.contains(test.name())) {
                 test.action().run();
                 passed++;
@@ -412,6 +416,113 @@ public final class ConfigLoomTest {
             check(b.poll(key, 0).isEmpty(), "zero-change poll through relay");
             var first = document(b, API, null);
             check(b.effective(API, null, first.digest()).document().isEmpty(), "conditional transport response");
+        }
+    }
+
+    private static void layerReuse() throws Exception {
+        try (var dir = new Scratch()) {
+            try (var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri())) {
+                publish(client, EAST, 0, "seed",
+                        edit(Scope.tenant(), "x", 1),
+                        edit(Scope.environment("prod"), "y", 1),
+                        edit(Scope.application(API), "z", 1));
+                Path layers = dir.root.resolve("layers.v2.log");
+                check(Files.isRegularFile(layers), "v2 layer log missing");
+                long previous = Files.size(layers);
+                for (int i = 2; i <= 6; i++) {
+                    publish(client, EAST, i - 1, "app-" + i, edit(Scope.application(API), "z", i));
+                    long now = Files.size(layers);
+                    check(now > previous, "changed application layer was not appended");
+                    previous = now;
+                }
+                publish(client, EAST, 6, "flip", edit(Scope.tenant(), "x", 2));
+                long flipped = Files.size(layers);
+                check(flipped > previous, "new tenant layer was not appended");
+                publish(client, EAST, 7, "flop", edit(Scope.tenant(), "x", 1));
+                equal(flipped, Files.size(layers));
+                publish(client, EAST, 8, "flip-again", edit(Scope.tenant(), "x", 2));
+                equal(flipped, Files.size(layers));
+                equal(9L, metric(client, "layer_writes"));
+                publish(client, EAST, 9, "mask-app", operation(Scope.application(API), "z", "MASK"));
+                long masked = Files.size(layers);
+                var receipt = client.revoke(EAST, 10, "undo-mask", 1);
+                equal(11L, receipt.activation().revision());
+                equal(masked, Files.size(layers));
+                var restored = document(client, API, 11L);
+                equal("APPLICATION", winner(restored, "z"));
+                equal(1L, Json.integer(value(restored, "z")));
+                equal(1L, Json.integer(value(document(client, API, 1L), "z")));
+                publish(client, EAST, 11, "drop-all",
+                        operation(Scope.tenant(), "x", "DROP"),
+                        operation(Scope.environment("prod"), "y", "DROP"),
+                        operation(Scope.application(API), "z", "DROP"));
+                equal(masked, Files.size(layers));
+                check(document(client, API, null).fields().isEmpty(), "expected empty effective document");
+            }
+            Path journal = dir.root.resolve("revisions.v2.log");
+            Path layerLog = dir.root.resolve("layers.v2.log");
+            long journalBytes = Files.size(journal);
+            long layerBytes = Files.size(layerLog);
+            byte[] torn = {0, 0, 0, 100, 1, 2};
+            Files.write(journal, torn, StandardOpenOption.APPEND);
+            Files.write(layerLog, torn, StandardOpenOption.APPEND);
+            try (var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri())) {
+                equal(12L, client.head(EAST));
+                equal(journalBytes, Files.size(journal));
+                equal(layerBytes, Files.size(layerLog));
+                check(document(client, API, null).fields().isEmpty(), "empty revision did not survive restart");
+                check(document(client, API, 11L).fields().size() > 0, "revision 11 material changed");
+                equal(13L, publish(client, EAST, 12, "reseed", edit(Scope.tenant(), "x", 9))
+                        .activation().revision());
+                equal(9L, Json.integer(value(document(client, API, null), "x")));
+            }
+        }
+    }
+
+    private static void upgradeCut() throws Exception {
+        cutUpgradeAt(Boundary.Point.UPGRADE_BEFORE_COMMIT);
+        cutUpgradeAt(Boundary.Point.UPGRADE_AFTER_COMMIT);
+    }
+
+    private static void cutUpgradeAt(Boundary.Point point) throws Exception {
+        try (var dir = new Scratch()) {
+            Path state = dir.root.resolve("state");
+            var key = new SubscriberKey(EAST, "upgrader");
+            configloom.observe.Offer offered;
+            try (var run = server(state, Boundary.NONE, configloom.store.StoreLayout.V1);
+                 var client = new ConfigClient(run.uri())) {
+                publish(client, EAST, 0, "one", edit(Scope.tenant(), "x", 1),
+                        edit(Scope.environment("prod"), "y", 1));
+                publish(client, EAST, 1, "two", edit(Scope.application(API), "z", 1));
+                publish(client, WEST, 0, "other", edit(Scope.tenant(), "w", 1));
+                client.register(key, API);
+                offered = client.poll(key, 0).orElseThrow().offer();
+            }
+            var fault = new Fault();
+            fault.arm(point);
+            io(() -> server(state, fault));
+            if (point == Boundary.Point.UPGRADE_AFTER_COMMIT) {
+                check(Files.exists(state.resolve("storage.v2")), "committed upgrade marker missing");
+                check(Files.exists(state.resolve("storage.v1")), "v1 cleanup ran before its boundary");
+            } else {
+                check(!Files.exists(state.resolve("storage.v2")), "uncommitted upgrade wrote the v2 marker");
+                check(Files.exists(state.resolve("storage.v1")), "uncommitted upgrade lost the v1 marker");
+                check(Files.exists(state.resolve("revisions.v1.log")), "uncommitted upgrade lost the v1 journal");
+            }
+            try (var run = server(state, Boundary.NONE); var client = new ConfigClient(run.uri())) {
+                equal(2L, client.head(EAST));
+                equal(1L, client.head(WEST));
+                check(Files.exists(state.resolve("storage.v2")), "upgrade did not commit on reopen");
+                check(!Files.exists(state.resolve("revisions.v1.log")), "v1 journal survived completed upgrade");
+                String again = client.draft(EAST, 0, List.of(edit(Scope.tenant(), "x", 1),
+                        edit(Scope.environment("prod"), "y", 1)));
+                equal(true, client.publish(EAST, 0, "one", again).replayed());
+                equal(offered, client.poll(key, 0).orElseThrow().offer());
+                client.ack(key, offered);
+                equal(3L, publish(client, EAST, 2, "three", edit(Scope.tenant(), "x", 3)).activation().revision());
+                equal(3L, Json.integer(value(document(client, API, null), "x")));
+                equal(1L, Json.integer(value(document(client, API, 2L), "x")));
+            }
         }
     }
 }
