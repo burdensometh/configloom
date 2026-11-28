@@ -24,6 +24,7 @@ cli=(java -cp build/configloom.jar configloom.ClientMain http://127.0.0.1:7490)
 "${cli[@]}" get east prod api
 "${cli[@]}" explain east prod api timeout
 "${cli[@]}" watch-once east prod api local-api /tmp/configloom-applied.json
+"${cli[@]}" watch-catch-up east prod api reconciler /tmp/configloom-reconcile.json 0
 "${cli[@]}" revoke east 1 back-to-empty 0
 ```
 
@@ -35,6 +36,7 @@ cli=(java -cp build/configloom.jar configloom.ClientMain http://127.0.0.1:7490)
 - 模板只引用同一上下文的获胜键。整项 `{{key}}` 保留标量类型，混合文本按规范文本渲染。数组和对象允许作为字面值。模版图中的掩蔽、缺键、非标量、环及超预算会使候选被拒绝，仓中保留逐上下文的解释。
 - 条件读取的 ETag 表示有效文档摘要。它包含类型、来源和掩蔽标志，激活号由独立响应头返回。来源从应用层改回环境层时，即使值相同，摘要也会变。
 - 订阅绑定完整上下文。代理先持久化 offer，客户端收到内容并持久应用后才 ACK。重新连接时返还原目标修订与摘要。最新 ACK 可重放，过期令牌不会推回水位。无待确认时允许合并中间修订。两个观察客户端可按不同速度收敛。
+- 需要对账的订阅可选用 `catch-up` 模式，从指定已知修订起按激活顺序逐份交付有效文档变化（先改值再撤销的两次变化都在内，相邻相同摘要跳过）。无变化的扫描不抬高已应用游标；同值但来源变化仍交付。断线后先还原待确认令牌，确认后从已应用修订之后继续，不漏不重。默认 `coalesce` 订阅行为不变。
 - 同步失败后，相关发布目录或观察流会进入需恢复状态，客户端从旧地址或新入口重新连入同一权威进程时可按原身份重试。代理仅供同一机器的受信配置组件使用，数据采用自有的合成配置。
 - `java -jar build/configloom.jar relay http://127.0.0.1:7490 7491` 启动独立的无状态 v1 入口。可启第二个入口并换连接，令牌和游标由同一权威服务保存。
 

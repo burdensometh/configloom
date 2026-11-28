@@ -129,6 +129,9 @@ public final class StorageAudit {
             settings.catalog().require(context);
             var counts = totals.get(context.tenant());
             counts.subscriptions++;
+            if (state.origin() != null) {
+                history(context.tenant()).require(state.origin());
+            }
             if (state.cursor() != null) {
                 verifyOffer(context, state.cursor().applied());
                 counts.confirmed++;

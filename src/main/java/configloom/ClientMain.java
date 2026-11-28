@@ -51,6 +51,7 @@ public final class ClientMain {
                       explain TENANT ENV APP KEY [REVISION]
                       state TENANT SUBSCRIBER
                       watch-once TENANT ENV APP SUBSCRIBER APPLIED_FILE [WAIT_MS]
+                      watch-catch-up TENANT ENV APP SUBSCRIBER APPLIED_FILE ORIGIN [WAIT_MS]
                     """);
             return;
         }
@@ -115,6 +116,10 @@ public final class ClientMain {
                 arity(args, 5, 6);
                 yield watch(client, args);
             }
+            case "watch-catch-up" -> {
+                arity(args, 6, 7);
+                yield watch(client, args, number(args[5]), args.length == 7 ? number(args[6]) : 0);
+            }
             default -> throw new IllegalArgumentException("unknown command " + op);
         };
     }
@@ -126,6 +131,19 @@ public final class ClientMain {
         var file = new AppliedFile(Path.of(args[4]), key, context);
         var watcher = new WatchingClient(client, key, context, file);
         var result = watcher.applyNext(args.length == 6 ? number(args[5]) : 0);
+        return watchResult(result);
+    }
+
+    private static Map<String, Object> watch(ConfigClient client, String[] args, long origin, long waitMs)
+            throws java.io.IOException, InterruptedException {
+        var context = context(args);
+        var key = new SubscriberKey(context.tenant(), args[3]);
+        var file = new AppliedFile(Path.of(args[4]), key, context);
+        var watcher = WatchingClient.catchUp(client, key, context, file, origin);
+        return watchResult(watcher.applyNext(waitMs));
+    }
+
+    private static Map<String, Object> watchResult(java.util.Optional<WatchingClient.Applied> result) {
         if (result.isEmpty()) return Json.object("status", "unchanged");
         var applied = result.orElseThrow();
         return Json.object("status", "applied", "localWrite", applied.changedLocalSnapshot(),

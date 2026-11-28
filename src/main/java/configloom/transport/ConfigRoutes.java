@@ -7,6 +7,7 @@ import configloom.Json;
 import configloom.Problem;
 import configloom.Settings;
 import configloom.observe.SubscriberKey;
+import configloom.observe.SubscriptionMode;
 import configloom.release.Activation;
 
 import java.io.IOException;
@@ -153,10 +154,13 @@ final class ConfigRoutes {
             request.requireMethod("POST");
             request.queryFields();
             var body = request.jsonBody();
-            Json.fields(body, "id", "env", "app");
+            Json.fields(body, "id", "env", "app", "mode", "origin");
             var key = new SubscriberKey(tenant, Json.string(body.get("id")));
             var context = new ContextKey(tenant, Json.string(body.get("env")), Json.string(body.get("app")));
-            return Response.json(200, loom.observations().register(key, context).json());
+            var mode = SubscriptionMode.parseOrDefault(body.get("mode") == null
+                    ? null : Json.string(body.get("mode")));
+            Long origin = body.get("origin") == null ? null : Json.integer(body.get("origin"));
+            return Response.json(200, loom.observations().register(key, context, mode, origin).json());
         }
         if (parts.length > 6) throw unknown();
         var key = new SubscriberKey(tenant, parts[4]);

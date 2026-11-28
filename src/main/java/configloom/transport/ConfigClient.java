@@ -7,6 +7,7 @@ import configloom.Json;
 import configloom.observe.Offer;
 import configloom.observe.ObservedCursor;
 import configloom.observe.SubscriberKey;
+import configloom.observe.SubscriptionMode;
 import configloom.observe.SubscriptionState;
 import configloom.release.Activation;
 
@@ -168,13 +169,31 @@ public final class ConfigClient implements AutoCloseable {
     }
 
     public SubscriptionState register(SubscriberKey key, ContextKey context) throws IOException, InterruptedException {
+        return register(key, context, SubscriptionMode.COALESCE, null);
+    }
+
+    /**
+     * Registers a catch-up subscription that starts from a known revision and delivers every
+     * effective document change after it, in activation order.
+     */
+    public SubscriptionState catchUp(SubscriberKey key, ContextKey context, long origin)
+            throws IOException, InterruptedException {
+        return register(key, context, SubscriptionMode.CATCH_UP, origin);
+    }
+
+    public SubscriptionState register(SubscriberKey key, ContextKey context, SubscriptionMode mode, Long origin)
+            throws IOException, InterruptedException {
         if (!key.tenant().equals(context.tenant())) throw new IllegalArgumentException("context tenant differs");
         return decoded(() -> {
             Reply reply = post(route(key.tenant()) + "/subscriptions",
-                    Json.object("id", key.id(), "env", context.environment(), "app", context.application()), null);
+                    Json.object("id", key.id(), "env", context.environment(), "app", context.application(),
+                            "mode", mode.wireName(), "origin", origin), null);
             SubscriptionState state = SubscriptionState.parse(reply.body());
             if (!state.subscriber().equals(key) || !state.context().equals(context)) {
                 throw new IllegalArgumentException("registration changed context");
+            }
+            if (state.mode() != mode || !java.util.Objects.equals(state.origin(), origin)) {
+                throw new IllegalArgumentException("registration changed delivery mode");
             }
             return state;
         });

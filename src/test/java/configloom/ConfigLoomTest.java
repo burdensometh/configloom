@@ -2,6 +2,7 @@ package configloom;
 
 import configloom.catalog.Scope;
 import configloom.observe.SubscriberKey;
+import configloom.observe.SubscriptionMode;
 import configloom.store.AppliedFile;
 import configloom.transport.ConfigClient;
 import configloom.transport.LoopbackRelay;
@@ -43,6 +44,11 @@ public final class ConfigLoomTest {
                 new Case("registration-move-before-reply", ConfigLoomTest::registrationFailure),
                 new Case("one-data-root-owner", ConfigLoomTest::lock),
                 new Case("relay-replacement-keeps-offer", ConfigLoomTest::relay),
+                new Case("catch-up-delivers-each-change-in-order", ConfigLoomTest::catchUpOrder),
+                new Case("catch-up-scanned-unchanged-keeps-cursor", ConfigLoomTest::catchUpCursor),
+                new Case("catch-up-reconnects-pending-then-continues", ConfigLoomTest::catchUpReconnect),
+                new Case("coalesce-still-merges-intermediate", ConfigLoomTest::coalesceStillMerges),
+                new Case("catch-up-rejects-invalid-origin", ConfigLoomTest::catchUpRejectsUnknownOrigin),
                 new Case("real-process-exit-at-revision-force", ProcessFault::verify),
                 new Case("golden-v1-roundtrip-and-tail", Fixtures::check))) {
             if (filters.isEmpty() || filters.contains(test.name())) {
@@ -395,6 +401,139 @@ public final class ConfigLoomTest {
              var client = new ConfigClient(run.uri())) {
             io(() -> server(dir.root, Boundary.NONE));
             equal("ready", client.health().get("status"));
+        }
+    }
+
+    private static void catchUpOrder() throws Exception {
+        try (var dir = new Scratch(); var run = server(dir.root, Boundary.NONE);
+             var client = new ConfigClient(run.uri())) {
+            publish(client, EAST, 0, "seed", edit(Scope.tenant(), "x", 1));
+            var key = new SubscriberKey(EAST, "reconcile");
+            var bound = client.catchUp(key, API, 0);
+            equal(SubscriptionMode.CATCH_UP, bound.mode());
+            equal(0L, bound.origin());
+            var first = client.poll(key, 0).orElseThrow();
+            equal(1L, first.offer().revision());
+            equal(1L, Json.integer(value(first.document(), "x")));
+            client.ack(key, first.offer());
+
+            // Change the value, then revoke back to the known revision: both are real changes.
+            publish(client, EAST, 1, "raised", edit(Scope.environment("prod"), "x", 2));
+            var raised = client.poll(key, 0).orElseThrow();
+            equal(2L, raised.offer().revision());
+            equal(2L, Json.integer(value(raised.document(), "x")));
+            client.ack(key, raised.offer());
+            var revoked = client.revoke(EAST, 2, "back", 1);
+            equal(3L, revoked.activation().revision());
+            var back = client.poll(key, 0).orElseThrow();
+            equal(3L, back.offer().revision());
+            equal(1L, Json.integer(value(back.document(), "x")));
+            client.ack(key, back.offer());
+
+            // Same value from a different winning source still changes the effective digest.
+            publish(client, EAST, 3, "source", edit(Scope.application(API), "x", 1));
+            var source = client.poll(key, 0).orElseThrow();
+            equal(4L, source.offer().revision());
+            equal(1L, Json.integer(value(source.document(), "x")));
+            equal("APPLICATION", winner(source.document(), "x"));
+            client.ack(key, source.offer());
+            check(client.poll(key, 0).isEmpty(), "catch-up replayed a settled revision");
+        }
+    }
+
+    private static void catchUpCursor() throws Exception {
+        try (var dir = new Scratch(); var run = server(dir.root, Boundary.NONE);
+             var client = new ConfigClient(run.uri())) {
+            var key = new SubscriberKey(EAST, "reconcile");
+            client.catchUp(key, API, 0);
+            // Revision 1 touches only another context; scanning it must not advance the cursor.
+            publish(client, EAST, 0, "worker-only", edit(Scope.application(WORKER), "y", 9));
+            check(client.poll(key, 0).isEmpty(), "unrelated context produced an offer");
+            equal(null, client.state(key).cursor());
+            // Revision 2 changes this context, so it is offered even though revision 1 was scanned.
+            publish(client, EAST, 1, "api-change", edit(Scope.tenant(), "x", 5));
+            var changed = client.poll(key, 0).orElseThrow();
+            equal(2L, changed.offer().revision());
+            client.ack(key, changed.offer());
+            equal(2L, client.state(key).cursor().applied().revision());
+            // Revision 3 again touches only the other context; the applied cursor stays at 2 even
+            // across repeated idle polls that keep scanning the unchanged frontier.
+            publish(client, EAST, 2, "worker-again", edit(Scope.application(WORKER), "y", 10));
+            check(client.poll(key, 0).isEmpty(), "scan of unchanged revision produced an offer");
+            check(client.poll(key, 0).isEmpty(), "repeated idle scan produced an offer");
+            equal(2L, client.state(key).cursor().applied().revision());
+        }
+    }
+
+    private static void catchUpReconnect() throws Exception {
+        try (var dir = new Scratch()) {
+            var key = new SubscriberKey(EAST, "reconcile");
+            configloom.observe.Offer pending;
+            try (var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri())) {
+                client.catchUp(key, API, 0);
+                publish(client, EAST, 0, "one", edit(Scope.tenant(), "x", 1));
+                pending = client.poll(key, 0).orElseThrow().offer();
+                equal(1L, pending.revision());
+                publish(client, EAST, 1, "two", edit(Scope.tenant(), "x", 2));
+                publish(client, EAST, 2, "three", edit(Scope.tenant(), "x", 3));
+            }
+            try (var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri())) {
+                // The original unacknowledged offer comes back first, token and document intact.
+                var replay = client.poll(key, 0).orElseThrow();
+                equal(pending, replay.offer());
+                equal(1L, Json.integer(value(replay.document(), "x")));
+                client.ack(key, replay.offer());
+                // Then the client resumes exactly after the applied revision, without skipping or repeating.
+                var second = client.poll(key, 0).orElseThrow();
+                equal(2L, second.offer().revision());
+                equal(2L, Json.integer(value(second.document(), "x")));
+                client.ack(key, second.offer());
+                var third = client.poll(key, 0).orElseThrow();
+                equal(3L, third.offer().revision());
+                equal(3L, Json.integer(value(third.document(), "x")));
+                client.ack(key, third.offer());
+                check(client.poll(key, 0).isEmpty(), "catch-up repeated a settled revision");
+            }
+        }
+    }
+
+    private static void coalesceStillMerges() throws Exception {
+        try (var dir = new Scratch(); var run = server(dir.root, Boundary.NONE);
+             var client = new ConfigClient(run.uri())) {
+            var key = new SubscriberKey(EAST, "reader");
+            // Registering without a mode keeps the original coalescing behaviour.
+            var bound = client.register(key, API);
+            equal(SubscriptionMode.COALESCE, bound.mode());
+            equal(null, bound.origin());
+            client.ack(key, client.poll(key, 0).orElseThrow().offer());
+            publish(client, EAST, 0, "one", edit(Scope.tenant(), "x", 1));
+            publish(client, EAST, 1, "two", edit(Scope.tenant(), "x", 2));
+            publish(client, EAST, 2, "three", edit(Scope.tenant(), "x", 3));
+            var merged = client.poll(key, 0).orElseThrow();
+            equal(3L, merged.offer().revision());
+            equal(3L, Json.integer(value(merged.document(), "x")));
+            reject("MODE_CONFLICT", () -> client.catchUp(key, API, 0));
+            reject("MODE_CONFLICT", () -> client.register(key, API, SubscriptionMode.CATCH_UP, 0L));
+        }
+    }
+
+    private static void catchUpRejectsUnknownOrigin() throws Exception {
+        try (var dir = new Scratch(); var run = server(dir.root, Boundary.NONE);
+             var client = new ConfigClient(run.uri())) {
+            publish(client, EAST, 0, "one", edit(Scope.tenant(), "x", 1));
+            var key = new SubscriberKey(EAST, "reconcile");
+            reject("UNKNOWN_REVISION", () -> client.catchUp(key, API, 9));
+            reject("UNKNOWN_SUBSCRIPTION", () -> client.state(key));
+            // Origins are per tenant: west's revision space is independent of east's.
+            publish(client, WEST, 0, "west", edit(Scope.tenant(), "x", 1));
+            var west = client.catchUp(new SubscriberKey(WEST, "west"), WEST_API, 1);
+            equal(1L, west.origin());
+            check(client.poll(new SubscriberKey(WEST, "west"), 0).isEmpty(), "origin revision was redelivered");
+            var done = client.catchUp(key, API, 1);
+            equal(SubscriptionMode.CATCH_UP, done.mode());
+            equal(1L, done.origin());
+            // Idempotent re-registration is allowed with an identical mode and origin.
+            equal(done, client.catchUp(key, API, 1));
         }
     }
 

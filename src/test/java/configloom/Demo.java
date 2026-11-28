@@ -64,6 +64,28 @@ public final class Demo {
                     replay.delivery().offer().revision(), follow.delivery().offer().revision(),
                     Json.integer(value(follow.delivery().document(), "timeout")),
                     winner(follow.delivery().document(), "timeout"), frontB.state(west).cursor().applied().revision());
+
+            // A reconciler starts from a known revision and observes each change after it in order,
+            // including a same-value source change and a revoke that restores an earlier document.
+            var reconciler = new SubscriberKey(EAST, "reconcile");
+            var reconcileLocal = new AppliedFile(files.resolve("reconcile.json"), reconciler, API);
+            var catchUp = WatchingClient.catchUp(frontB, reconciler, API, reconcileLocal, 3);
+            var rolledBack = catchUp.applyNext(0).orElseThrow();
+            equal(4L, rolledBack.delivery().offer().revision());
+            equal("ENVIRONMENT", winner(rolledBack.delivery().document(), "timeout"));
+            publish(admin, EAST, 4, "reconcile-source", edit(Scope.application(API), "timeout", 20));
+            var sourceOnly = catchUp.applyNext(0).orElseThrow();
+            equal(5L, sourceOnly.delivery().offer().revision());
+            equal("APPLICATION", winner(sourceOnly.delivery().document(), "timeout"));
+            var revokeBack = admin.revoke(EAST, 5, "reconcile-back", 4);
+            equal(6L, revokeBack.activation().revision());
+            var restored = catchUp.applyNext(0).orElseThrow();
+            equal(6L, restored.delivery().offer().revision());
+            equal("ENVIRONMENT", winner(restored.delivery().document(), "timeout"));
+            check(catchUp.applyNext(0).isEmpty(), "catch-up repeated a settled revision");
+            System.out.printf("catch-up cursor=%d revoke=%d source-change=%d final=%s%n",
+                    admin.state(reconciler).cursor().applied().revision(), rolledBack.delivery().offer().revision(),
+                    sourceOnly.delivery().offer().revision(), winner(restored.delivery().document(), "timeout"));
         }
         System.out.println("DEMO PASS");
     }
