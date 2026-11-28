@@ -127,6 +127,10 @@ public final class StorageAudit {
         ContextKey context = state.context();
         try {
             settings.catalog().require(context);
+            for (configloom.observe.RebindReceipt receipt : state.rebinds()) {
+                settings.catalog().require(receipt.from());
+                settings.catalog().require(receipt.to());
+            }
             var counts = totals.get(context.tenant());
             counts.subscriptions++;
             if (state.cursor() != null) {

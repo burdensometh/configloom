@@ -41,6 +41,12 @@ public final class ConfigLoomTest {
                 new Case("ack-before-replace", () -> ackFailure(Boundary.Point.ACK_BEFORE_REPLACE)),
                 new Case("ack-after-replace", () -> ackFailure(Boundary.Point.ACK_AFTER_REPLACE)),
                 new Case("registration-move-before-reply", ConfigLoomTest::registrationFailure),
+                new Case("rebind-keeps-id-and-discards-pending", ConfigLoomTest::rebind),
+                new Case("rebind-replay-and-conflicts", ConfigLoomTest::rebindReplay),
+                new Case("rebind-fences-old-token-across-restart", ConfigLoomTest::rebindRestart),
+                new Case("rebind-before-replace", () -> rebindFailure(Boundary.Point.REBIND_BEFORE_REPLACE)),
+                new Case("rebind-after-replace", () -> rebindFailure(Boundary.Point.REBIND_AFTER_REPLACE)),
+                new Case("rebind-first-observation-replaces-local-config", ConfigLoomTest::rebindLocal),
                 new Case("one-data-root-owner", ConfigLoomTest::lock),
                 new Case("relay-replacement-keeps-offer", ConfigLoomTest::relay),
                 new Case("real-process-exit-at-revision-force", ProcessFault::verify),
@@ -386,6 +392,145 @@ public final class ConfigLoomTest {
                 equal(API, client.state(key).context());
                 reject("CONTEXT_CONFLICT", () -> client.register(key, WORKER));
                 equal(API, client.register(key, API).context());
+            }
+        }
+    }
+
+    private static void rebind() throws Exception {
+        try (var dir = new Scratch(); var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri())) {
+            var key = new SubscriberKey(EAST, "renamer");
+            equal(API, client.register(key, API).context());
+            publish(client, EAST, 0, "move", edit(Scope.tenant(), "x", 1),
+                    edit(Scope.application(API), "only.api", true));
+            var pending = client.poll(key, 0).orElseThrow();
+            equal(API, pending.document().context());
+            var switched = client.rebind(key, WORKER, "move-app");
+            equal(false, switched.replayed());
+            equal(key, switched.state().subscriber());
+            equal(WORKER, switched.state().context());
+            equal(null, switched.state().cursor());
+            equal(null, switched.state().pending());
+            equal(API, switched.receipt().from());
+            equal(WORKER, switched.receipt().to());
+            equal(pending.offer().sequence(), switched.receipt().sequence());
+            equal(WORKER, client.state(key).context());
+            var first = client.poll(key, 0).orElseThrow();
+            equal(WORKER, first.document().context());
+            check(first.offer().sequence() > pending.offer().sequence(), "new binding reused an old sequence");
+            equal(1L, Json.integer(value(first.document(), "x")));
+            check(!first.document().fields().containsKey("only.api"), "application layer leaked across contexts");
+            equal(1L, first.offer().revision());
+        }
+    }
+
+    private static void rebindReplay() throws Exception {
+        try (var dir = new Scratch(); var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri())) {
+            var key = new SubscriberKey(EAST, "replay");
+            client.register(key, API);
+            var first = client.rebind(key, WORKER, "switch-1");
+            var again = client.rebind(key, WORKER, "switch-1");
+            equal(true, again.replayed());
+            equal(first.receipt(), again.receipt());
+            equal(first.state(), again.state());
+            reject("REQUEST_CONFLICT", () -> client.rebind(key, API, "switch-1"));
+            reject("CONTEXT_UNCHANGED", () -> client.rebind(key, WORKER, "switch-2"));
+            var back = client.rebind(key, API, "switch-2");
+            equal(false, back.replayed());
+            equal(WORKER, back.receipt().from());
+            equal(API, back.receipt().to());
+            equal(API, client.state(key).context());
+            // Replaying the earlier switch after a later one still returns the
+            // original result and does not move the current binding.
+            var late = client.rebind(key, WORKER, "switch-1");
+            equal(true, late.replayed());
+            equal(WORKER, late.state().context());
+            equal(null, late.state().pending());
+            equal(API, client.state(key).context());
+        }
+    }
+
+    private static void rebindRestart() throws Exception {
+        try (var dir = new Scratch()) {
+            var key = new SubscriberKey(EAST, "durable");
+            configloom.observe.Offer stale;
+            configloom.observe.RebindReceipt receipt;
+            try (var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri())) {
+                publish(client, EAST, 0, "seed", edit(Scope.tenant(), "x", 1));
+                client.register(key, API);
+                stale = client.poll(key, 0).orElseThrow().offer();
+                receipt = client.rebind(key, WORKER, "durable-switch").receipt();
+            }
+            try (var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri())) {
+                var restored = client.state(key);
+                equal(WORKER, restored.context());
+                equal(null, restored.pending());
+                equal(null, restored.cursor());
+                equal(receipt, restored.rebindReceipt("durable-switch"));
+                reject("STALE_OFFER", () -> client.ack(key, stale));
+                var fresh = client.poll(key, 0).orElseThrow();
+                equal(WORKER, fresh.document().context());
+                check(!fresh.offer().token().equals(stale.token()), "new binding reused an old token");
+                var applied = client.ack(key, fresh.offer());
+                equal(fresh.offer().sequence(), applied.cursor().applied().sequence());
+                equal(true, client.rebind(key, WORKER, "durable-switch").replayed());
+            }
+        }
+    }
+
+    private static void rebindFailure(Boundary.Point point) throws Exception {
+        try (var dir = new Scratch()) {
+            var fault = new Fault();
+            var key = new SubscriberKey(EAST, "faulted");
+            try (var run = server(dir.root, fault); var client = new ConfigClient(run.uri())) {
+                client.register(key, API);
+                client.poll(key, 0).orElseThrow();
+                fault.arm(point);
+                reject("IO_FAILURE", () -> client.rebind(key, WORKER, "fault-switch"));
+                reject("SUBSCRIPTION_FENCED", () -> client.state(key));
+            }
+            try (var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri())) {
+                boolean moved = point == Boundary.Point.REBIND_AFTER_REPLACE;
+                // Recovery yields exactly one intact binding: never a mix of old
+                // context with a cleared cursor, or new context with old pending.
+                var state = client.state(key);
+                equal(moved ? WORKER : API, state.context());
+                equal(moved, state.pending() == null);
+                equal(moved, state.rebindReceipt("fault-switch") != null);
+                var replayed = client.rebind(key, WORKER, "fault-switch");
+                equal(moved, replayed.replayed());
+                equal(WORKER, client.state(key).context());
+                if (moved) equal(replayed.state(), client.state(key));
+            }
+        }
+    }
+
+    private static void rebindLocal() throws Exception {
+        try (var dir = new Scratch()) {
+            var key = new SubscriberKey(EAST, "local");
+            var local = new AppliedFile(dir.root.resolve("local.json"), key, API);
+            try (var run = server(dir.root, Boundary.NONE); var client = new ConfigClient(run.uri())) {
+                publish(client, EAST, 0, "ctx", edit(Scope.application(API), "app.only", "api"),
+                        edit(Scope.application(WORKER), "worker.only", "worker"));
+                client.register(key, API);
+                check(local.apply(client.poll(key, 0).orElseThrow()), "first local write");
+                check(local.read().document().fields().containsKey("app.only"), "api layer missing");
+                long head = client.head(EAST);
+                client.rebind(key, WORKER, "local-move");
+                local.rebind(WORKER);
+                var delivery = client.poll(key, 0).orElseThrow();
+                // No new tenant revision was published, yet the first observation
+                // carries the complete new document.
+                equal(head, client.head(EAST));
+                equal(head, delivery.offer().revision());
+                equal(WORKER, delivery.document().context());
+                check(delivery.document().fields().containsKey("worker.only"), "worker layer missing");
+                check(local.apply(delivery), "expected replace of local snapshot");
+                var replaced = local.read();
+                equal(WORKER, replaced.document().context());
+                check(!replaced.document().fields().containsKey("app.only"), "old context survived replacement");
+                check(replaced.document().fields().containsKey("worker.only"), "new context incomplete");
+                client.ack(key, delivery.offer());
+                check(client.poll(key, 0).isEmpty(), "unchanged switch issued another offer");
             }
         }
     }

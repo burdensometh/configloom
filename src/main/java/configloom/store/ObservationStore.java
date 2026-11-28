@@ -14,7 +14,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 public final class ObservationStore {
-    public enum Change { REGISTER, OFFER, ACK }
+    public enum Change { REGISTER, OFFER, ACK, REBIND }
 
     private static final int MAGIC = 0x434c4331;
     private static final int MAX_BYTES = 16_384;
@@ -88,6 +88,7 @@ public final class ObservationStore {
             switch (change) {
                 case REGISTER -> boundary.at(Boundary.Point.REGISTER_BEFORE_REPLACE);
                 case ACK -> boundary.at(Boundary.Point.ACK_BEFORE_REPLACE);
+                case REBIND -> boundary.at(Boundary.Point.REBIND_BEFORE_REPLACE);
                 case OFFER -> {}
             }
         });
@@ -95,6 +96,7 @@ public final class ObservationStore {
         switch (change) {
             case REGISTER -> boundary.at(Boundary.Point.REGISTER_AFTER_REPLACE);
             case ACK -> boundary.at(Boundary.Point.ACK_AFTER_REPLACE);
+            case REBIND -> boundary.at(Boundary.Point.REBIND_AFTER_REPLACE);
             case OFFER -> {}
         }
     }

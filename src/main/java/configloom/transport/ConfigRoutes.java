@@ -168,8 +168,19 @@ final class ConfigRoutes {
         return switch (parts[5]) {
             case "poll" -> polls.poll(request, key);
             case "ack" -> ack(request, key);
+            case "rebind" -> rebind(request, key);
             default -> throw unknown();
         };
+    }
+
+    private Response rebind(Request request, SubscriberKey key) throws IOException {
+        request.requireMethod("POST");
+        request.queryFields();
+        var body = request.jsonBody();
+        Json.fields(body, "requestKey", "env", "app");
+        var context = new ContextKey(key.tenant(), Json.string(body.get("env")), Json.string(body.get("app")));
+        var result = loom.observations().rebind(key, context, Json.string(body.get("requestKey")));
+        return Response.json(result.replayed() ? 200 : 201, result.json());
     }
 
     private Response ack(Request request, SubscriberKey key) throws IOException {

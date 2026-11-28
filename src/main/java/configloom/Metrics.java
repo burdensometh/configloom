@@ -8,7 +8,7 @@ public final class Metrics {
     public enum Count {
         CONTEXT_EVALUATIONS, OVERLAY_DEFINITIONS, GRAPH_EDGES, CANDIDATE_CONTEXTS,
         REVISION_FORCES, CURSOR_WRITES, OFFERS, ACKS, EMPTY_POLLS,
-        ACTIVATIONS, WAKE_SIGNALS, WAITERS_WOKEN
+        ACTIVATIONS, WAKE_SIGNALS, WAITERS_WOKEN, REBINDS
     }
 
     private final Map<Count, LongAdder> counters = new EnumMap<>(Count.class);

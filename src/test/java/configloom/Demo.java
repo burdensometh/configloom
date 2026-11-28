@@ -64,6 +64,23 @@ public final class Demo {
                     replay.delivery().offer().revision(), follow.delivery().offer().revision(),
                     Json.integer(value(follow.delivery().document(), "timeout")),
                     winner(follow.delivery().document(), "timeout"), frontB.state(west).cursor().applied().revision());
+
+            // Rename the application while keeping the same subscriber: the binding
+            // switches to the worker context and the pending state moves as one unit.
+            var renamed = watcher.rebind(WORKER, "rename-to-worker");
+            equal(WORKER, frontA.state(east).context());
+            equal(null, frontA.state(east).pending());
+            equal(3L, renamed.receipt().sequence());
+            var worker = watcher.applyNext(0).orElseThrow();
+            equal(4L, worker.delivery().offer().revision());
+            equal(4L, worker.delivery().offer().sequence());
+            equal(WORKER, worker.delivery().document().context());
+            equal(false, worker.delivery().document().fields().containsKey("mode"));
+            equal(true, watcher.rebind(WORKER, "rename-to-worker").replayed());
+            System.out.printf("rebound id=%s from=%s to=%s old-token-sequence=%d new-offer-sequence=%d local=%s%n",
+                    renamed.state().subscriber().id(), renamed.receipt().from().application(),
+                    renamed.receipt().to().application(), renamed.receipt().sequence(),
+                    worker.delivery().offer().sequence(), watcher.context().application());
         }
         System.out.println("DEMO PASS");
     }

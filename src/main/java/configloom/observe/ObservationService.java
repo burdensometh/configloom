@@ -77,6 +77,10 @@ public final class ObservationService {
     private void restore(SubscriptionState state) throws IOException {
         try {
             catalog.require(state.context());
+            for (RebindReceipt receipt : state.rebinds()) {
+                catalog.require(receipt.from());
+                catalog.require(receipt.to());
+            }
             if (state.cursor() != null) checkedDocument(state.context(), state.cursor().applied());
             if (state.pending() != null) checkedDocument(state.context(), state.pending());
             if (subscriptions.putIfAbsent(state.subscriber(), new Cell(state)) != null) {
@@ -203,6 +207,43 @@ public final class ObservationService {
             persist(cell, applied, ObservationStore.Change.ACK);
             metrics.increment(Metrics.Count.ACKS);
             return new Acknowledged(applied.cursor(), false);
+        } finally {
+            cell.lock.unlock();
+        }
+    }
+
+    public RebindResult rebind(SubscriberKey key, ContextKey target, String requestKey) throws IOException {
+        Names.id(requestKey, "request key");
+        if (!key.tenant().equals(target.tenant())) {
+            throw new IllegalArgumentException("rebind target belongs to another tenant");
+        }
+        Cell cell = require(key);
+        cell.lock.lock();
+        try {
+            cell.healthy();
+            SubscriptionState state = cell.state;
+            RebindReceipt existing = state.rebindReceipt(requestKey);
+            if (existing != null) {
+                if (!existing.to().equals(target)) {
+                    throw Problem.conflict("REQUEST_CONFLICT", "request key already names a different binding switch");
+                }
+                return new RebindResult(state.after(existing), existing, true);
+            }
+            catalog.require(target);
+            if (state.context().equals(target)) {
+                throw Problem.conflict("CONTEXT_UNCHANGED", "subscriber is already bound to the target context");
+            }
+            if (state.rebinds().size() >= SubscriptionState.MAX_REBINDS) {
+                throw new Problem(507, "REBIND_LIMIT", "binding switch history is full");
+            }
+            RebindReceipt receipt = RebindReceipt.issue(key, state.context(), target, state.sequence(),
+                    requestKey, Math.max(0, clock.millis()));
+            // Context switch and discarded pending offer are one state value, hence
+            // one cursor record.
+            SubscriptionState next = state.rebind(receipt);
+            persist(cell, next, ObservationStore.Change.REBIND);
+            metrics.increment(Metrics.Count.REBINDS);
+            return new RebindResult(next, receipt, false);
         } finally {
             cell.lock.unlock();
         }

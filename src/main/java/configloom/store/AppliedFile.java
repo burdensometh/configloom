@@ -16,13 +16,27 @@ public final class AppliedFile {
 
     private final Path path;
     private final SubscriberKey key;
-    private final ContextKey context;
+    private ContextKey context;
 
     public AppliedFile(Path path, SubscriberKey key, ContextKey context) {
         if (!key.tenant().equals(context.tenant())) throw new IllegalArgumentException("context belongs to another tenant");
         this.path = path.toAbsolutePath().normalize();
         this.key = key;
         this.context = context;
+    }
+
+    public synchronized ContextKey context() {
+        return context;
+    }
+
+    /**
+     * Accepts the target binding before its first observation is applied. Until
+     * that observation lands, {@link #read()} still returns the complete old
+     * snapshot; the first new offer replaces it atomically and completely.
+     */
+    public synchronized void rebind(ContextKey target) {
+        if (!key.tenant().equals(target.tenant())) throw new IllegalArgumentException("target belongs to another tenant");
+        this.context = target;
     }
 
     public Applied read() throws IOException {
@@ -46,11 +60,19 @@ public final class AppliedFile {
     // The application owns this path and serializes writes through this instance.
     public synchronized boolean apply(ConfigClient.Delivery incoming) throws IOException {
         verify(incoming.offer(), incoming.document());
+        if (!incoming.document().context().equals(context)) {
+            throw new IOException("offer belongs to a binding the application has not accepted");
+        }
         Applied previous = read();
         if (previous != null) {
             if (previous.offer().equals(incoming.offer())) return false;
-            if (previous.offer().sequence() >= incoming.offer().sequence()
-                    || previous.offer().revision() >= incoming.offer().revision()) {
+            // Sequence is monotonic across binding switches, so an offer from a
+            // previous binding can never overwrite a newer snapshot.
+            if (previous.offer().sequence() >= incoming.offer().sequence()) {
+                throw new IOException("refusing to replace application snapshot with an older offer");
+            }
+            if (previous.document().context().equals(incoming.document().context())
+                    && previous.offer().revision() >= incoming.offer().revision()) {
                 throw new IOException("refusing to replace application snapshot with an older offer");
             }
         }
@@ -64,7 +86,7 @@ public final class AppliedFile {
 
     private void verify(Offer offer, ConfigClient.Document document) {
         offer.verify(key);
-        if (!document.context().equals(context) || offer.revision() != document.revision()
+        if (!document.context().tenant().equals(key.tenant()) || offer.revision() != document.revision()
                 || !offer.digest().equals(document.digest())) {
             throw new IllegalArgumentException("application snapshot offer identity mismatch");
         }

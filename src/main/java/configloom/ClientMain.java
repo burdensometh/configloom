@@ -50,6 +50,7 @@ public final class ClientMain {
                       get TENANT ENV APP [REVISION]
                       explain TENANT ENV APP KEY [REVISION]
                       state TENANT SUBSCRIBER
+                      rebind TENANT SUBSCRIBER REQUEST_KEY ENV APP
                       watch-once TENANT ENV APP SUBSCRIBER APPLIED_FILE [WAIT_MS]
                     """);
             return;
@@ -110,6 +111,14 @@ public final class ClientMain {
             case "state" -> {
                 arity(args, 2, 2);
                 yield client.state(new SubscriberKey(tenant(args), args[1])).json();
+            }
+            case "rebind" -> {
+                arity(args, 5, 5);
+                var key = new SubscriberKey(tenant(args), args[1]);
+                var target = new ContextKey(tenant(args), args[3], args[4]);
+                var result = client.rebind(key, target, args[2]);
+                yield Json.object("state", result.state().json(), "rebind", result.receipt().json(),
+                        "replayed", result.replayed());
             }
             case "watch-once" -> {
                 arity(args, 5, 6);

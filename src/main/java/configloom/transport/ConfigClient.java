@@ -82,6 +82,7 @@ public final class ConfigClient implements AutoCloseable {
     public record Effective(long revision, String digest, Optional<Document> document) {}
     public record Delivery(Offer offer, Document document) {}
     public record Ack(ObservedCursor cursor, boolean replayed) {}
+    public record Rebinding(SubscriptionState state, configloom.observe.RebindReceipt receipt, boolean replayed) {}
 
     private record Reply(int status, Map<String, Object> body, java.net.http.HttpHeaders headers) {}
 
@@ -210,6 +211,22 @@ public final class ConfigClient implements AutoCloseable {
             ObservedCursor cursor = ObservedCursor.parse(reply.body().get("cursor"));
             if (!cursor.applied().equals(offer)) throw new IllegalArgumentException("acknowledgement returned another offer");
             return new Ack(cursor, Json.bool(reply.body().get("replayed")));
+        });
+    }
+
+    public Rebinding rebind(SubscriberKey key, ContextKey target, String requestKey)
+            throws IOException, InterruptedException {
+        if (!key.tenant().equals(target.tenant())) throw new IllegalArgumentException("target tenant differs");
+        return decoded(() -> {
+            Reply reply = post(route(key) + "/rebind",
+                    Json.object("requestKey", requestKey, "env", target.environment(), "app", target.application()), null);
+            SubscriptionState state = SubscriptionState.parse(reply.body().get("state"));
+            var receipt = configloom.observe.RebindReceipt.parse(reply.body().get("rebind"));
+            if (!state.subscriber().equals(key) || !state.context().equals(target)
+                    || !receipt.to().equals(target)) {
+                throw new IllegalArgumentException("rebind changed subscriber or target");
+            }
+            return new Rebinding(state, receipt, Json.bool(reply.body().get("replayed")));
         });
     }
 

@@ -14,6 +14,8 @@ public interface Boundary {
         REGISTER_AFTER_REPLACE,
         ACK_BEFORE_REPLACE,
         ACK_AFTER_REPLACE,
+        REBIND_BEFORE_REPLACE,
+        REBIND_AFTER_REPLACE,
         POLL_BEFORE_WAIT
     }
 

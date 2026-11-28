@@ -12,7 +12,7 @@ public final class WatchingClient {
 
     private final ConfigClient client;
     private final SubscriberKey key;
-    private final ContextKey context;
+    private ContextKey context;
     private final AppliedFile file;
 
     public WatchingClient(ConfigClient client, SubscriberKey key, ContextKey context, AppliedFile file) {
@@ -22,7 +22,24 @@ public final class WatchingClient {
         this.file = file;
     }
 
-    public Optional<Applied> applyNext(long waitMs) throws IOException, InterruptedException {
+    public synchronized ContextKey context() {
+        return context;
+    }
+
+    /**
+     * Switches the observed context while keeping the subscriber id. The local
+     * snapshot is left intact until the first observation under the new binding
+     * replaces it as one atomic write.
+     */
+    public synchronized ConfigClient.Rebinding rebind(ContextKey target, String requestKey)
+            throws IOException, InterruptedException {
+        var result = client.rebind(key, target, requestKey);
+        file.rebind(target);
+        context = target;
+        return result;
+    }
+
+    public synchronized Optional<Applied> applyNext(long waitMs) throws IOException, InterruptedException {
         client.register(key, context);
         var pending = client.poll(key, waitMs);
         if (pending.isEmpty()) return Optional.empty();
