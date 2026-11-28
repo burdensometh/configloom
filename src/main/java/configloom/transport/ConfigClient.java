@@ -83,6 +83,29 @@ public final class ConfigClient implements AutoCloseable {
     public record Delivery(Offer offer, Document document) {}
     public record Ack(ObservedCursor cursor, boolean replayed) {}
 
+    public record Rebase(String draft, long base, long target, int edits, boolean conflict,
+                         Map<String, Object> detail) {
+        public boolean empty() {
+            return draft == null;
+        }
+
+        public List<Map<String, Object>> conflicts() {
+            return Json.array(detail.get("conflicts")).stream().map(Json::map).toList();
+        }
+
+        public List<Map<String, Object>> redundant() {
+            return Json.array(detail.get("redundant")).stream().map(Json::map).toList();
+        }
+
+        public List<Map<String, Object>> applied() {
+            return Json.array(detail.get("applied")).stream().map(Json::map).toList();
+        }
+
+        public Map<String, Object> validation() {
+            return Json.map(detail.get("validation"));
+        }
+    }
+
     private record Reply(int status, Map<String, Object> body, java.net.http.HttpHeaders headers) {}
 
     private final URI base;
@@ -115,6 +138,22 @@ public final class ConfigClient implements AutoCloseable {
 
     public Map<String, Object> preview(TenantKey tenant, String id) throws IOException, InterruptedException {
         return get(route(tenant) + "/preview?draft=" + Names.digest(id)).body();
+    }
+
+    public Rebase rebase(TenantKey tenant, String id, long target) throws IOException, InterruptedException {
+        return decoded(() -> {
+            Reply reply = post(route(tenant) + "/rebase", Json.object("draft", Names.digest(id), "target", target), null);
+            if (reply.status() != 201) throw new IOException("unexpected rebase status " + reply.status());
+            Map<String, Object> body = reply.body();
+            Object rawDraft = body.get("draft");
+            String draft = rawDraft == null ? null : Names.digest(Json.string(rawDraft));
+            var result = new Rebase(draft, Json.integer(body.get("base")), Json.integer(body.get("target")),
+                    Math.toIntExact(Json.integer(body.get("edits"))), Json.bool(body.get("conflict")), body);
+            if (result.conflict() || result.target() != target) {
+                throw new IllegalArgumentException("rebase response identity mismatch");
+            }
+            return result;
+        });
     }
 
     public Published publish(TenantKey tenant, long previous, String request, String draft)

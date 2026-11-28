@@ -42,6 +42,7 @@ final class ConfigRoutes {
             case "head" -> head(request, tenant);
             case "history" -> history(request, tenant);
             case "draft" -> draft(request, tenant);
+            case "rebase" -> rebase(request, tenant);
             case "preview" -> preview(request, tenant);
             case "activate" -> activate(request, tenant);
             case "revoke" -> revoke(request, tenant);
@@ -75,6 +76,16 @@ final class ConfigRoutes {
         Json.fields(body, "base", "edits");
         var draft = loom.releases().draft(tenant, Json.integer(body.get("base")), body.get("edits"));
         return Response.json(201, Json.object("draft", draft.id(), "base", draft.base(), "edits", draft.edits().size()));
+    }
+
+    private Response rebase(Request request, TenantKey tenant) throws IOException {
+        request.requireMethod("POST");
+        request.queryFields();
+        var body = request.jsonBody();
+        Json.fields(body, "draft", "target");
+        var result = loom.releases().rebase(tenant, Json.string(body.get("draft")),
+                Json.integer(body.get("target")));
+        return Response.json(201, result.json());
     }
 
     private Response preview(Request request, TenantKey tenant) throws IOException {

@@ -116,6 +116,15 @@ final class Support {
         throw new AssertionError("expected " + code);
     }
 
+    static ConfigClient.Rejected ioReject(Action action) throws Exception {
+        try {
+            action.run();
+        } catch (ConfigClient.Rejected problem) {
+            return problem;
+        }
+        throw new AssertionError("expected a rejected request");
+    }
+
     static void io(Action action) throws Exception {
         try {
             action.run();

@@ -32,10 +32,20 @@ public final class ReleaseService {
         }
     }
 
+    public record RebaseResult(DraftPatch draft, RebasePlanner.Outcome outcome, ReleaseValidator.Summary validation) {
+        public Map<String, Object> json() {
+            var body = new TreeMap<String, Object>(outcome.json());
+            body.put("edits", draft == null ? 0 : draft.edits().size());
+            body.put("validation", validation.json());
+            return body;
+        }
+    }
+
     private final ContextCatalog catalog;
     private final DraftNormalizer normalizer;
     private final DocumentResolver resolver;
     private final ReleaseValidator validator;
+    private final RebasePlanner planner;
     private final Map<TenantKey, TenantHistory> tenants = new TreeMap<>();
     private final DraftShelf drafts = new DraftShelf();
     private final ReentrantLock lock = new ReentrantLock();
@@ -53,6 +63,7 @@ public final class ReleaseService {
         this.metrics = metrics;
         this.clock = clock;
         normalizer = new DraftNormalizer(catalog);
+        planner = new RebasePlanner(normalizer);
         resolver = new DocumentResolver(metrics, boundary, documentBytes);
         validator = new ReleaseValidator(resolver, catalog, metrics);
         for (var tenant : catalog.tenants()) tenants.put(tenant, new TenantHistory(tenant));
@@ -100,6 +111,48 @@ public final class ReleaseService {
             lock.unlock();
         }
         return validator.check(candidate, base);
+    }
+
+    /**
+     * Replays a draft staged against an older revision onto the requested target revision.
+     * The published history is never modified: the result is a separately activatable draft
+     * whose predecessor is the target. Conflicting scope/key slots reject the whole rebase
+     * with a three-side definition report and do not create any new draft.
+     */
+    public RebaseResult rebase(TenantKey tenant, String draftId, long target) throws IOException {
+        RebasePlanner.Outcome outcome;
+        lock.lock();
+        try {
+            healthy();
+            TenantHistory history = history(tenant);
+            DraftPatch source = drafts.require(tenant, draftId);
+            Revision baseRevision = history.require(source.base());
+            Revision targetRevision = history.require(target);
+            if (target < source.base()) {
+                throw Problem.conflict("REBASE_TARGET_BEFORE_BASE",
+                        "rebase target must not be older than the draft base");
+            }
+            outcome = planner.plan(source, baseRevision.material(), targetRevision);
+            if (outcome.conflict()) {
+                metrics.increment(Metrics.Count.REBASE_CONFLICTS);
+                throw new Problem(409, "REBASE_CONFLICT", "draft conflicts with the target revision",
+                        outcome.json());
+            }
+            metrics.increment(Metrics.Count.REBASES);
+            if (outcome.draft() == null) {
+                // Every intended edit is already present at the target: the rebase is a pure no-op,
+                // so there is nothing to stage and the target material needs no candidate re-check.
+                return new RebaseResult(null, outcome, validator.check(targetRevision.material(), target));
+            }
+            drafts.save(outcome.draft());
+            // Validation runs against the merged material: unrelated changes in the target
+            // revision stay in place, and cross-layer templates are re-checked as a whole.
+            LayerSet merged = targetRevision.material().edit(outcome.draft());
+            ReleaseValidator.Summary summary = validator.check(merged, target);
+            return new RebaseResult(outcome.draft(), outcome, summary);
+        } finally {
+            lock.unlock();
+        }
     }
 
     public Result publish(TenantKey tenant, long expectedHead, String key, String draft) throws IOException {

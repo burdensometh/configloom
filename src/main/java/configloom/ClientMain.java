@@ -44,6 +44,7 @@ public final class ClientMain {
                       head TENANT
                       history TENANT FROM LIMIT
                       draft TENANT BASE EDIT_ARRAY_JSON_FILE
+                      rebase TENANT DRAFT TARGET_REVISION
                       preview TENANT DRAFT
                       activate TENANT EXPECTED_HEAD REQUEST_KEY DRAFT
                       revoke TENANT EXPECTED_HEAD REQUEST_KEY TARGET
@@ -86,6 +87,10 @@ public final class ClientMain {
                     String draft = client.draft(tenant(args), number(args[1]), Json.array(Json.parse(edits)));
                     yield Json.object("draft", draft);
                 }
+            }
+            case "rebase" -> {
+                arity(args, 3, 3);
+                yield client.rebase(tenant(args), args[1], number(args[2])).detail();
             }
             case "preview" -> {
                 arity(args, 2, 2);

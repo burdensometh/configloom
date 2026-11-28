@@ -38,6 +38,23 @@ public final class DraftNormalizer {
         return new DraftPatch(tenant, base, edits, id);
     }
 
+    public DraftPatch rebuild(TenantKey tenant, long base, List<DraftPatch.Edit> source) {
+        contexts.contexts(tenant);
+        if (base < 0 || source.isEmpty()) throw new IllegalArgumentException("invalid draft base or empty draft");
+        var targets = new HashSet<Target>();
+        var edits = new ArrayList<DraftPatch.Edit>(source);
+        for (DraftPatch.Edit edit : edits) {
+            contexts.require(tenant, edit.scope());
+            if (!targets.add(new Target(edit.scope(), edit.key()))) {
+                throw new IllegalArgumentException("repeated draft scope and key " + edit.key());
+            }
+        }
+        edits.sort(Comparator.comparing(DraftPatch.Edit::scope).thenComparing(DraftPatch.Edit::key));
+        String id = Json.digest(Json.object("tenant", tenant.value(), "base", base,
+                "edits", edits.stream().map(DraftPatch.Edit::json).toList()));
+        return new DraftPatch(tenant, base, edits, id);
+    }
+
     private static DraftPatch.Edit read(Object input) {
         Map<String, Object> entry = Json.map(input);
         Json.fields(entry, "scope", "key", "op", "kind", "value");
